@@ -177,6 +177,84 @@ class TopDecode(BaseTest):
             self.errs.append(e)
 
 
+class TopPrefill(TopDecode):
+    """Teacher-forced prompt of n_tokens. Every prompt token but the last runs `prefill_prog`;
+    the last runs the full decode program and must produce the golden next token.
+
+    Checks after every token: the HBM KV cache for all positions so far (the only state a
+    prefill token must leave behind). After a prefill-program token, also the residual left in
+    act_buf (= golden x after layer L-2, since the last layer stops after its ATTN_BLOCK).
+    After the last token: residual, logits and result_token, as in TopDecode.
+    """
+    prompt = (7, 42, 3, 199, 18, 77, 120, 5)
+    prefill_prog = "prog"                   # program key for prompt tokens; "prog" = full decode program
+
+    async def start_token(self, A, n_instr, pos, token):
+        env, ax = self.env, self.env.axil
+        await ax.write(0x10, A & 0xFFFF_FFFF)
+        await ax.write(0x14, A >> 32)
+        await ax.write(0x18, n_instr)
+        await ax.write(0x1C, pos)
+        await ax.write(0x24, token)
+        irq0, t0 = env.irq.rises, env.domain.cycle
+        await ax.write(0x00, 1)
+        await env.domain.wait_until(lambda: env.irq.rises > irq0, timeout=self.token_timeout,
+                                    what=f"ap_done token {pos}")
+        cyc = env.domain.cycle - t0
+        await ax.write(0x0C, 1)
+        perf = {n: await ax.read(a) for n, a in (("ws_beats", 0x48), ("axi_err", 0x68))}
+        return cyc, await ax.read(0x20), perf
+
+    async def body(self):
+        env, ax, dut = self.env, self.env.axil, self.env.dut
+        model = TinyModel(seed=env.seed)
+        A = model.pack(env.hbm.mem, range(len(self.prompt)))
+        n_pre = model.n_instr if self.prefill_prog == "prog" else getattr(model, f"n_instr_{self.prefill_prog[5:]}")
+        self.logger.info(f"programs: decode {model.n_instr} instr, prompt uses '{self.prefill_prog}' ({n_pre} instr)")
+        await ax.write(0x04, 1)
+        await ax.write(0x08, 1)
+        total, tiles = 0, 0
+        for pos, token in enumerate(self.prompt):
+            last = pos == len(self.prompt) - 1
+            exp = model.step(token, pos)
+            key, n = ("prog", model.n_instr) if last else (self.prefill_prog, n_pre)
+            try:
+                cyc, got, perf = await self.start_token(A[key], n, pos, token)
+            except TimeoutError:
+                self.errs.append(f"token {pos}: HANG; state: {env.wd.snapshot()}")
+                return
+            total += cyc
+            tiles += perf["ws_beats"]
+            if perf["axi_err"]:
+                self.errs.append(f"token {pos}: axi_err set")
+            self.check_kv(model, pos)
+            x_hw = peek_act(dut, cfg.RGN_ACT, ACT_X, cfg.D_MODEL * 2, "<i2")
+            if last or key == "prog":
+                want = exp["x"]
+            else:
+                want = exp[f"x_l{cfg.N_LAYERS - 2}"]
+            if np.any(x_hw != want):
+                self.errs.append(f"token {pos} ({key}): residual mismatch, {int(np.sum(x_hw != want))} elements")
+            if last:
+                lg_hw = peek_act(dut, cfg.RGN_SCRATCH, SCR_LOGITS, cfg.VOCAB * 2, "<i2")
+                if np.any(lg_hw != exp["logits"]):
+                    self.errs.append(f"last prompt token: logits mismatch")
+                if got != exp["token"]:
+                    self.errs.append(f"last prompt token: result_token {got} != golden {exp['token']}")
+            self.profile.add(f"pos{pos}", program=key, cycles=cyc, weight_tiles=perf["ws_beats"])
+            self.logger.info(f"prompt pos={pos} tok={token} prog={key} cycles={cyc} tiles={perf['ws_beats']}")
+        self.profile.add("prompt_total", program=self.prefill_prog, tokens=len(self.prompt), cycles=total,
+                         weight_tiles=tiles, cycles_per_token=round(total / len(self.prompt), 1))
+        self.logger.info(f"PREFILL '{self.prefill_prog}': {len(self.prompt)} tokens, {total} cycles, {tiles} weight tiles")
+        self.expect_hbm_clean()
+
+
+@pyuvm.test()
+class TopPrefillBaseline(TopPrefill):
+    """Baseline: every prompt token runs the full decode program (what the host did before)."""
+    prefill_prog = "prog"
+
+
 @pyuvm.test()
 class TopDecode3Tokens(TopDecode):
     """3 autoregressive tokens (pos 0..2), every layer/unit/memory path, nominal HBM."""

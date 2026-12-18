@@ -109,15 +109,18 @@ def main():
     print(f"[host] prompt: {a.prompt!r} ({len(ids)} tokens)")
     if a.check:
         qm.reset()
-    t0 = time.time()
-    for pos, t in list(enumerate(ids))[1:]:
+    t0, pre_cyc = time.time(), 0
+    prompt = list(enumerate(ids))[1:]
+    for pos, t in prompt:              # baseline: full decode program for every prompt token
         nxt, cyc, _ = run(t, pos)
+        pre_cyc += cyc
         if a.check:
             g = qm.step(t, pos)["token"]
             if g != nxt:
                 print(f"\n[check] MISMATCH at prompt pos {pos}: fpga {nxt} golden {g}")
                 return 1
-    print(f"[host] prefill {len(ids) - 1} tokens in {time.time() - t0:.2f}s (last: {cyc} cycles = {cyc / 300:.0f} us)")
+    print(f"[host] prefill {len(prompt)} tokens (full decode program per token) in {time.time() - t0:.2f}s, "
+          f"kernel {pre_cyc} cycles = {pre_cyc / 300e3:.1f} ms at 300 MHz")
     out, t0 = [], time.time()
     sys.stdout.write("\n[FPGA] ")
     while len(out) < a.n and nxt != tok.eos:
