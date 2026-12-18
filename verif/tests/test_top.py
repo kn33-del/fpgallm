@@ -187,7 +187,7 @@ class TopPrefill(TopDecode):
     After the last token: residual, logits and result_token, as in TopDecode.
     """
     prompt = (7, 42, 3, 199, 18, 77, 120, 5)
-    prefill_prog = "prog"                   # program key for prompt tokens; "prog" = full decode program
+    prefill_prog = "prog_prefill"           # "prog" = baseline (full decode program per token)
 
     async def start_token(self, A, n_instr, pos, token):
         env, ax = self.env, self.env.axil
@@ -209,8 +209,9 @@ class TopPrefill(TopDecode):
         env, ax, dut = self.env, self.env.axil, self.env.dut
         model = TinyModel(seed=env.seed)
         A = model.pack(env.hbm.mem, range(len(self.prompt)))
-        n_pre = model.n_instr if self.prefill_prog == "prog" else getattr(model, f"n_instr_{self.prefill_prog[5:]}")
-        self.logger.info(f"programs: decode {model.n_instr} instr, prompt uses '{self.prefill_prog}' ({n_pre} instr)")
+        n_pre = model.n_instr if self.prefill_prog == "prog" else model.n_instr_prefill
+        self.logger.info(f"programs: decode {model.n_instr} instr, prefill {model.n_instr_prefill} instr; "
+                         f"prompt uses '{self.prefill_prog}'")
         await ax.write(0x04, 1)
         await ax.write(0x08, 1)
         total, tiles = 0, 0
@@ -253,6 +254,11 @@ class TopPrefill(TopDecode):
 class TopPrefillBaseline(TopPrefill):
     """Baseline: every prompt token runs the full decode program (what the host did before)."""
     prefill_prog = "prog"
+
+
+@pyuvm.test()
+class TopPrefillFast(TopPrefill):
+    """Prompt tokens run the prefill program (stops after the last layer's ATTN_BLOCK)."""
 
 
 @pyuvm.test()

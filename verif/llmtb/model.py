@@ -140,14 +140,34 @@ class TinyModel:
         for p in positions:
             c, s = rope_table(p, self.theta)
             hbm.write(T2_ROPE_BASE + p * cfg.COEFF_BYTES, np.concatenate([c, s]).astype("<i2").tobytes())
-        prog = self.program()
-        A["prog"] = al.take(len(prog) * 32)
-        for i, ins in enumerate(prog):
-            hbm.write(A["prog"] + 32 * i, cfg.INSTR.pack(**ins).to_bytes(32, "little"))
-        self.n_instr = len(prog)
+        for key, prog in (("prog", self.program()), ("prog_prefill", self.program(prefill=True))):
+            A[key] = al.take(len(prog) * 32)
+            for i, ins in enumerate(prog):
+                hbm.write(A[key] + 32 * i, cfg.INSTR.pack(**ins).to_bytes(32, "little"))
+        self.n_instr = len(self.program())
+        self.n_instr_prefill = len(self.program(prefill=True))
         return A
 
-    def program(self):
+    def program(self, prefill=False):
+        """Decode program: one token through every layer, LM head and argmax -> result_token.
+
+        prefill=True: the program for a prompt token whose output is NOT needed (every prompt
+        token but the last). Such a token only has to leave its K/V in the cache for later
+        positions, and K/V are written inside each layer's ATTN_BLOCK. Everything after the last
+        layer's ATTN_BLOCK is dead: that layer's residual add, RMSNORM, MLP_BLOCK, residual add,
+        the final RMSNORM, the LM head GEMM and ARGMAX. Skipping them removes the last layer's
+        MLP weights and the whole LM head from the HBM stream (~10% of TinyLlama's per-token
+        weight bytes). result_token is left unchanged; the host ignores it for these tokens.
+        """
+        P = self.program_full()
+        if not prefill:
+            return P
+        L = cfg.N_LAYERS
+        cut = 1 + 6 * (L - 1) + 2              # EMBED, L-1 full layers, last layer's RMSNORM+ATTN
+        assert P[cut - 1]["op"] == cfg.OP_ATTN_BLOCK and P[cut - 1]["layer"] == L - 1
+        return P[:cut] + [dict(op=cfg.OP_END)]
+
+    def program_full(self):
         A, act, hbm, scr = self.addr, cfg.RGN_ACT, cfg.RGN_HBM, cfg.RGN_SCRATCH
         a = cfg.addr
         P = [dict(op=cfg.OP_EMBED, src0=a(hbm, A["emb"]), dst=a(act, ACT_X))]

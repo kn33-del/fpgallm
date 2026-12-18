@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--device", default="0", help="device index or BDF")
     ap.add_argument("-n", type=int, default=64)
     ap.add_argument("--check", action="store_true", help="compare every token with the CPU golden")
+    ap.add_argument("--baseline-prefill", action="store_true",
+                    help="run the full decode program for every prompt token (for comparison)")
     a = ap.parse_args()
 
     import pyxrt
@@ -85,7 +87,8 @@ def main():
     img = BankedImage()
     A = qm.pack(img, range(cfg.MAX_SEQ))
     qm.write_bos_kv(img)
-    print(f"[host] packed {sum(len(p) for p in img.pages)} MB of HBM pages, {qm.n_instr} instructions")
+    print(f"[host] packed {sum(len(p) for p in img.pages)} MB of HBM pages, {qm.n_instr} instructions "
+          f"(prefill program {qm.n_instr_prefill})")
 
     dev = pyxrt.device(int(a.device) if a.device.isdigit() else a.device)
     uuid = dev.load_xclbin(pyxrt.xclbin(a.xclbin))
@@ -100,8 +103,9 @@ def main():
         bos.append(bo)
     print("[host] HBM loaded, bank bases:", " ".join(f"{bo.address():#x}" for bo in bos[:4]), "...")
 
-    def run(token, pos):
-        r = krn(A["prog"], qm.n_instr, pos, 0, token, *bos)
+    def run(token, pos, prefill=False):
+        prog, n = (A["prog_prefill"], qm.n_instr_prefill) if prefill else (A["prog"], qm.n_instr)
+        r = krn(prog, n, pos, 0, token, *bos)
         st = r.wait()
         return krn.read_register(0x20), krn.read_register(0x40), st
 
@@ -111,15 +115,18 @@ def main():
         qm.reset()
     t0, pre_cyc = time.time(), 0
     prompt = list(enumerate(ids))[1:]
-    for pos, t in prompt:              # baseline: full decode program for every prompt token
-        nxt, cyc, _ = run(t, pos)
+    for i, (pos, t) in enumerate(prompt):
+        # Only the last prompt token's output is used; the others just fill the KV cache.
+        fast = not a.baseline_prefill and i < len(prompt) - 1
+        nxt, cyc, _ = run(t, pos, prefill=fast)
         pre_cyc += cyc
         if a.check:
             g = qm.step(t, pos)["token"]
-            if g != nxt:
+            if not fast and g != nxt:
                 print(f"\n[check] MISMATCH at prompt pos {pos}: fpga {nxt} golden {g}")
                 return 1
-    print(f"[host] prefill {len(prompt)} tokens (full decode program per token) in {time.time() - t0:.2f}s, "
+    mode = "full decode program per token" if a.baseline_prefill else "prefill program"
+    print(f"[host] prefill {len(prompt)} tokens ({mode}) in {time.time() - t0:.2f}s, "
           f"kernel {pre_cyc} cycles = {pre_cyc / 300e3:.1f} ms at 300 MHz")
     out, t0 = [], time.time()
     sys.stdout.write("\n[FPGA] ")
