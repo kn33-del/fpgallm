@@ -141,8 +141,8 @@ endmodule
 // -----------------------------------------------------------------------------
 // vec_unit: streaming engine. Reads operands via rd, writes via wr, dispatches to the op datapath.
 //   Lanes per beat: 16 x VEC_W in, 32 x int8 out (quantizing ops) or 16 x VEC_W out.
-//   Two-operand ops (RESADD, SILU_MUL, RMSNORM gamma) share ONE rd port: alternate src0/src1 bursts
-//   through a small FIFO. Vector ops are <1% of runtime; don't overbuild.
+//   Two-operand ops buffer src0, then process src1 as it arrives. Argmax and
+//   the RMSNorm sum pass stream directly through the same input register.
 // -----------------------------------------------------------------------------
 module vec_unit import llm_pkg::*; #(
   parameter int FRAC_BITS = 8,
@@ -174,7 +174,7 @@ module vec_unit import llm_pkg::*; #(
     assert (!SILU_INTERLEAVED || (ARR_C*DATA_W) % BEAT_W == 0)
       else $fatal(1, "Interleaved gate/up tiles must pack whole output beats");
   end
-  typedef enum logic [3:0] {IDLE, RD0_REQ, RD0_DATA, RD1_REQ, RD1_DATA,
+  typedef enum logic [3:0] {IDLE, RD0_REQ, RD0_DATA, RD1_REQ,
                             FEED, DRAIN, NORM_WAIT, WR_REQ, WR_DATA,
                             WR_WAIT, FINISH} state_t;
   state_t state;
@@ -183,7 +183,9 @@ module vec_unit import llm_pkg::*; #(
   logic [23:0] position, chunk_elems;
   logic [IW-1:0] chunk_beats, read_index, feed_index, result_index, write_index;
   logic [IW-1:0] write_beats;
-  logic [BEAT_W-1:0] src0_buf [CHUNK_BEATS], src1_buf [CHUNK_BEATS];
+  logic [BEAT_W-1:0] src0_buf [CHUNK_BEATS], operand_q;
+  logic single_src, operand_valid, operand_last;
+  logic [23:0] remaining;
   logic [CHUNK_BEATS*BEAT_W-1:0] result_buf;
   logic [L-1:0][VEC_W-1:0] op0, op1, silu_y, residual_y;
   logic [L-1:0][DATA_W-1:0] norm_y, mul_y;
@@ -208,8 +210,12 @@ module vec_unit import llm_pkg::*; #(
     tile_left = 24'(ARR_C) - (pos % 24'(ARR_C));
     count = length - pos;
     if (count > 24'(CHUNK_ELEMS)) count = 24'(CHUNK_ELEMS);
-    if (op == V_SILU_MUL && SILU_INTERLEAVED && count > tile_left)
-      count = tile_left;
+    if (op == V_SILU_MUL && SILU_INTERLEAVED && count > tile_left) begin
+      // Batch whole interleaved tiles. A short final tile needs a shorter
+      // row_beats, so give it its own request.
+      if (tile_left == 24'(ARR_C)) count = count - count % 24'(ARR_C);
+      else count = tile_left;
+    end
     return count;
   endfunction
 
@@ -220,12 +226,13 @@ module vec_unit import llm_pkg::*; #(
   assign chunk_beats = IW'((32'(chunk_elems)+L-1)/L);
   assign write_beats = cmd_q.op == V_RESADD ? chunk_beats
                      : IW'((chunk_elems*DATA_W+BEAT_W-1)/BEAT_W);
-  assign op0 = src0_buf[AW'(feed_index)];
-  assign op1 = src1_buf[AW'(feed_index)];
-  assign op_count = $bits(op_count)'(32'(chunk_elems)-32'(feed_index)*L >= L
-                                  ? L : 32'(chunk_elems)-32'(feed_index)*L);
-  assign op_last = 32'(position) + 32'(feed_index)*L + 32'(op_count) == 32'(cmd_q.len);
-  assign op_valid = state == FEED;
+  assign single_src = collect_norm || cmd_q.op == V_ARGMAX;
+  assign op0 = single_src ? operand_q : src0_buf[AW'(feed_index)];
+  assign op1 = operand_q;
+  assign remaining = cmd_q.len - position - 24'(feed_index)*24'(L);
+  assign op_count = $bits(op_count)'(remaining >= 24'(L) ? 24'(L) : remaining);
+  assign op_last = remaining <= 24'(L);
+  assign op_valid = state == FEED && operand_valid;
   assign read_element = (cmd_q.op == V_SILU_MUL && SILU_INTERLEAVED)
                       ? (32'(position)/ARR_C)*(2*ARR_C)+(32'(position)%ARR_C)
                       : 32'(position);
@@ -308,8 +315,16 @@ module vec_unit import llm_pkg::*; #(
     rd.req.base.off = rd.req.base.off + read_offset;
     rd.req.row_beats = 16'(chunk_beats);
     rd.req.n_rows = 16'd1;
+    if (single_src) begin
+      // No chunk buffer needed. Split only at the memory protocol's limit.
+      rd.req.row_beats = 32'(remaining) > 65535*L ? 16'hffff : 16'((32'(remaining)+L-1)/L);
+    end else if (cmd_q.op == V_SILU_MUL && SILU_INTERLEAVED && chunk_elems > 24'(ARR_C)) begin
+      rd.req.row_beats = 16'(ARR_C/L);
+      rd.req.n_rows = 16'(32'(chunk_elems)/ARR_C);
+      rd.req.row_stride = 2*ARR_C*VEC_BYTES;
+    end
     rd.req_valid = state == RD0_REQ || state == RD1_REQ;
-    rd.ready = state == RD0_DATA || state == RD1_DATA;
+    rd.ready = state == RD0_DATA || (state == FEED && (!operand_valid || op_ready));
 
     wr.req = '0;
     wr.req.base = cmd_q.dst;
@@ -332,10 +347,19 @@ module vec_unit import llm_pkg::*; #(
       chunk_elems <= '0;
       read_index <= '0;
       feed_index <= '0;
+      operand_valid <= 1'b0;
+      operand_last <= 1'b0;
       result_index <= '0;
       write_index <= '0;
       result_buf <= '0;
     end else begin
+      if (state == FEED && rd.ready) begin
+        operand_valid <= rd.valid;
+        if (rd.valid) begin
+          operand_q <= rd.data;
+          operand_last <= rd.last;
+        end
+      end
       case (state)
         IDLE: if (cmd_valid) begin
           cmd_q <= cmd;
@@ -344,37 +368,31 @@ module vec_unit import llm_pkg::*; #(
           chunk_elems <= next_chunk(cmd.op, 0, cmd.len);
           result_buf <= '0;
           result_index <= '0;
+          feed_index <= '0;
           state <= cmd.len == 0 || !(cmd.op inside {V_RMSNORM,V_RESADD,V_SILU_MUL,V_ARGMAX})
                  ? FINISH : RD0_REQ;
         end
-        RD0_REQ: if (rd.req_ready) begin read_index <= '0; state <= RD0_DATA; end
+        RD0_REQ: if (rd.req_ready) begin
+          read_index <= '0;
+          state <= single_src ? FEED : RD0_DATA;
+        end
         RD0_DATA: if (rd.valid) begin
           src0_buf[AW'(read_index)] <= rd.data;
           read_index <= read_index + 1'b1;
-          if (rd.last) begin
+          if (rd.last) state <= RD1_REQ;
+        end
+        RD1_REQ: if (rd.req_ready) state <= FEED;
+        FEED: if (op_valid && op_ready) begin
+          if (single_src) begin
+            if (op_last) state <= collect_norm ? NORM_WAIT : DRAIN;
+            else begin
+              position <= position + 24'(L);
+              if (operand_last) state <= RD0_REQ;
+            end
+          end else if (operand_last) begin
             feed_index <= '0;
-            state <= collect_norm || cmd_q.op == V_ARGMAX ? FEED : RD1_REQ;
-          end
-        end
-        RD1_REQ: if (rd.req_ready) begin read_index <= '0; state <= RD1_DATA; end
-        RD1_DATA: if (rd.valid) begin
-          src1_buf[AW'(read_index)] <= rd.data;
-          read_index <= read_index + 1'b1;
-          if (rd.last) begin feed_index <= '0; state <= FEED; end
-        end
-        FEED: if (op_ready) begin
-          feed_index <= feed_index + 1'b1;
-          if (feed_index + 1'b1 == chunk_beats) begin
-            if (collect_norm || cmd_q.op == V_ARGMAX) begin
-              if (position + chunk_elems == cmd_q.len)
-                state <= collect_norm ? NORM_WAIT : DRAIN;
-              else begin
-                position <= position + chunk_elems;
-                chunk_elems <= next_chunk(cmd_q.op, position+chunk_elems, cmd_q.len);
-                state <= RD0_REQ;
-              end
-            end else state <= DRAIN;
-          end
+            state <= DRAIN;
+          end else feed_index <= feed_index + 1'b1;
         end
         DRAIN: if (cmd_q.op == V_ARGMAX && arg_done) state <= FINISH;
         NORM_WAIT: if (norm_ready) begin
@@ -465,7 +483,7 @@ module rmsnorm import llm_pkg::*; #(
   logic [2*ROOT_W-1:0] radicand;
   logic [ROOT_W-1:0] root;
   logic [GAIN_W-1:0] gain;
-  logic div_start, div_done, root_done, gain_pending;
+  logic div_start, div_done, root_done, gain_pending, model_mean;
   logic [DIV_W-1:0] dividend, divisor, quotient;
   logic product_valid, norm_valid, product_ready, norm_pipe_ready, result_ready;
 
@@ -482,7 +500,10 @@ module rmsnorm import llm_pkg::*; #(
     assign sum_tree[i] = sum_tree[2*i] + sum_tree[2*i+1];
   end
 
-  assign div_start = state == N_MEAN || (state == N_GAIN && !gain_pending);
+  // The model's normal RMS length is a compile-time power of two. Compute
+  // its exact unsigned mean with wiring and keep the divider for other lengths.
+  assign model_mean = (D_MODEL & (D_MODEL-1)) == 0 && length == 24'(D_MODEL);
+  assign div_start = (state == N_MEAN && !model_mean) || (state == N_GAIN && !gain_pending);
   assign dividend = state == N_MEAN ? DIV_W'(sum_sq)
                   : (DIV_W'(1) << (GAIN_FRAC+FRAC_BITS+ROOT_FRAC));
   assign divisor = state == N_MEAN ? DIV_W'(length) : DIV_W'(root);
@@ -518,12 +539,12 @@ module rmsnorm import llm_pkg::*; #(
           sum_sq <= sum_sq + sum_tree[1];
           if (in_last) state <= N_MEAN;
         end
-        N_MEAN: state <= N_MEAN_WAIT;
-        N_MEAN_WAIT: if (div_done) begin
-          radicand <= ((2*ROOT_W)'(quotient) + (2*ROOT_W)'(EPS_RAW > 0 ? EPS_RAW : 1))
+        N_MEAN, N_MEAN_WAIT: if (model_mean || div_done) begin
+          radicand <= ((model_mean ? (2*ROOT_W)'(sum_sq >> $clog2(D_MODEL)) : (2*ROOT_W)'(quotient))
+                       + (2*ROOT_W)'(EPS_RAW > 0 ? EPS_RAW : 1))
                     << (2*ROOT_FRAC);
           state <= N_ROOT;
-        end
+        end else state <= N_MEAN_WAIT;
         N_ROOT: state <= N_ROOT_WAIT;
         N_ROOT_WAIT: if (root_done) state <= N_GAIN;
         N_GAIN: begin
