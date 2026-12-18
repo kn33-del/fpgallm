@@ -41,13 +41,16 @@ module t4_fifo #(
   localparam logic [AW:0] DEP = (AW+1)'(DEPTH);
 
   logic [W-1:0] mem [DEPTH];
-  logic [AW:0]  wptr, rptr;
+  logic [AW:0]  wptr, rptr, used;
   logic         mem_empty, fetch;
 
+  // Subtract modulo the pointer width *before* extending the count.
+  // Widening the subtraction reports phantom entries whenever wptr wraps.
+  assign used      = wptr - rptr;
   assign mem_empty = (wptr == rptr);
-  assign full      = ((wptr - rptr) == DEP);
+  assign full      = (used == DEP);
   assign fetch     = !mem_empty && (!valid || pop);
-  assign count     = (AW+2)'(wptr - rptr) + (AW+2)'(valid);
+  assign count     = (AW+2)'(used) + (AW+2)'(valid);
 
   always_ff @(posedge clk) begin
     if (push && !full) mem[wptr[AW-1:0]] <= din;
@@ -1070,14 +1073,17 @@ module act_buf import llm_pkg::*; #(
   logic          s1_v, s1_l, s2_v, s2_l;
   logic [BEAT_W-1:0] s1_d, s2_d;
   logic [BEAT_W:0]   of_dout;
-  logic          of_valid, of_pop;
+  logic          of_valid, of_pop, of_full;
   logic [3:0]    of_count;
 
   assign rq_r     = !r_busy;
   assign r_addr   = r_base + AW'(r_col);
   assign last_iss = (r_col == r_rbeats - 1) && (r_row == r_rows - 1);
+  // The FIFO holds four RAM words plus its output register. Reserve one
+  // slot per in-flight URAM read. Using all five slots avoids a bubble
+  // every fifth cycle without a combinational path from rr to the RAM.
   assign issue    = r_busy && !r_iss_done &&
-                    ({1'b0, of_count} + 5'(s1_v) + 5'(s2_v) < 5'd4);
+                    ({1'b0, of_count} + 5'(s1_v) + 5'(s2_v) < 5'd5);
 
   always_ff @(posedge clk) begin
     if (issue) s1_d <= mem[r_addr];
@@ -1117,13 +1123,17 @@ module act_buf import llm_pkg::*; #(
   end
 
   t4_fifo #(.W(BEAT_W + 1), .DEPTH(4)) u_of (
-    .clk, .rst_n, .din ({s2_l, s2_d}), .push (s2_v), .full (),
+    .clk, .rst_n, .din ({s2_l, s2_d}), .push (s2_v), .full (of_full),
     .dout (of_dout), .valid (of_valid), .pop (of_pop), .count (of_count)
   );
   assign rdata  = of_dout[BEAT_W-1:0];
   assign rl     = of_dout[BEAT_W];
   assign rv     = of_valid;
   assign of_pop = rv && rr;
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n && s2_v)
+    assert (!of_full) else $fatal(1, "act_buf: no FIFO slot for returning URAM read");
+`endif
 
   // ===================== WRITE =====================
   logic          w_busy, w_last;

@@ -2,6 +2,7 @@
 module t1_read_model import llm_pkg::*; #(
   parameter int W = BEAT_W,
   parameter int BASE = 0,
+  parameter int ROW_STRIDE_SCALE = 1,
   parameter region_e REGION = RGN_ACT,
   parameter logic [31:0] SEED = 32'h75134abc,
   parameter int CAPACITY = 4096
@@ -46,7 +47,7 @@ module t1_read_model import llm_pkg::*; #(
         bus.valid <= 0;
         if (!stalls || rng[5:3] > 1) begin
           int index;
-          index = (int'(req.base.off)-BASE + row*int'(req.row_stride))/(W/8)+beat;
+          index = (int'(req.base.off)-BASE + row*int'(req.row_stride)*ROW_STRIDE_SCALE)/(W/8)+beat;
           if (index < 0 || index >= CAPACITY) $fatal(1, "Read outside model memory: %0d", index);
           bus.data <= mem[index];
           bus.valid <= 1;
@@ -83,7 +84,8 @@ module tb_t1_engine import llm_pkg::*; #(
   t1_read_model #(.BASE(S_BASE), .REGION(RGN_HBM), .SEED(32'h2468ace1)) s_model (
     .clk, .rst_n, .stalls, .bus(s_rd)
   );
-  t1_read_model #(.W(R*C*DATA_W), .BASE(B_BASE), .REGION(RGN_HBM),
+  // B strides are in per-PC bytes. The model stores complete tiles.
+  t1_read_model #(.W(R*C*DATA_W), .BASE(B_BASE), .ROW_STRIDE_SCALE(N_HBM), .REGION(RGN_HBM),
                   .SEED(32'hdeadbeef), .CAPACITY(1024)) b_model (
     .clk, .rst_n, .stalls, .bus(b_rd)
   );
@@ -213,7 +215,9 @@ module tb_t1_engine import llm_pkg::*; #(
       cmd.cmd_valid = 0;
       do @(negedge clk); while (!cmd.done);
       if (cmd.done_tag != 4'(tag)) $fatal(1, "Wrong done tag");
-      if (w_active || done_delay != 0 || committed-committed_before != expected_tiles)
+      // Decode commits the contiguous vector once. Prefill commits each
+      // strided tile separately. Check every beat and last marker above.
+      if (w_active || done_delay != 0 || committed-committed_before != (m == 1 ? 1 : expected_tiles))
         $fatal(1, "done before writes committed");
       if (writes-writes_before != c_count) $fatal(1, "Missing C writes");
       if (a_model.beats-a_before != a_count*expected_tiles || b_model.beats-b_before != b_count)

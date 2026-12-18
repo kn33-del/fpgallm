@@ -142,7 +142,30 @@ class T1BackToBackTags(T1Base):
 
 
 @pyuvm.test()
+class T1StreamingTiles(T1Base):
+    """Wrap the scale FIFO twice, with both scale-limited and weight-limited commands."""
+    cases = [(1, 31, 2311, cfg.OUT_VEC), (1, 223, 2077, cfg.OUT_I8),
+             (1, 32, 2223, cfg.OUT_ACC32)]
+
+    def extra_checks(self):
+        errs = []
+        for port in (self.env.a_rd, self.env.c_wr):
+            if len(port.reqs) != len(self.cases):
+                errs.append(f"{port.name}: expected one request per decode command")
+        if self.env.s_rd.stats.get("dut_stall", 0):
+            errs.append("scale responses were blocked on the shared HBM channel")
+        return errs
+
+
+@pyuvm.test()
 class T1ProfileGemv(T1Base):
     """Profiling: zero-latency, no-backpressure memories -> intrinsic engine efficiency."""
     env_cls = T1FastEnv
-    cases = [(1, 1024, 256, cfg.OUT_VEC), (1, 2048, 64, cfg.OUT_VEC), (4, 256, 128, cfg.OUT_VEC)]
+    cases = [(1, 1024, 256, cfg.OUT_VEC), (1, 2048, 64, cfg.OUT_VEC), (4, 256, 128, cfg.OUT_VEC),
+             (1, 2048, 2048, cfg.OUT_VEC)]
+
+    def extra_checks(self):
+        # With ideal memory these decode shapes need one array fill/drain
+        # plus bounded command and write latency, independent of tile count.
+        return [f"decode pipeline drained between tiles: {g}" for g in self.gemm_prof
+                if g["m"] == 1 and g["cycles"] > g["array_slices"] + cfg.ARR_R + cfg.ARR_C + 24]

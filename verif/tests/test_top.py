@@ -10,10 +10,10 @@ import random
 import numpy as np
 import pyuvm
 
-from llmtb import cfg
+from llmtb import cfg, golden
 from llmtb.bfm import AxiHbm, AxiLiteMaster, Comp, rv
 from llmtb.mem import beat_to_bytes
-from llmtb.model import ACT_X, SCR_LOGITS, TinyModel
+from llmtb.model import ACT_X, SCR_LOGITS, TinyModel, put_wide
 from llmtb.uvm import BaseEnv, BaseTest
 
 assert cfg.TINY, "test_top must run with LLM_TINY=1 (run.py sets it)"
@@ -195,3 +195,43 @@ class TopDecodeCrossTile(TopDecode):
     """34 tokens: KV cache crosses the 32-position tile boundary (ragged score/value tiles)."""
     n_tokens = 34
     first_token = 3
+
+
+@pyuvm.test()
+class TopProjection(BaseTest):
+    """Full 2048 x 2048 projection through T1 and all 32 shared HBM ports."""
+    env_cls = TopEnv
+
+    async def body(self):
+        env, ax, mem = self.env, self.env.axil, self.env.hbm.mem
+        g = np.random.default_rng(env.seed)
+        k = n = 2048
+        x = g.integers(-128, 128, k, dtype=np.int8)
+        w = g.integers(-128, 128, (k, n), dtype=np.int8)
+        scales = g.integers(-4096, 4096, n, dtype=np.int32)
+        prog_addr, x_addr, w_addr, s_addr = 0x48000000, 0x48001000, 0x100000, 0x48002F00
+        mem.write(x_addr, x.tobytes())
+        put_wide(mem, w_addr, w)
+        # The first scale burst crosses 4 KiB on a PC also delivering weights.
+        mem.write(s_addr, golden.pack_scales(scales))
+        # Each OP_EMBED copies D_MODEL int16 codes. Use it as a byte copy
+        # with token_in=0 to load a full-sized vector on the tiny-model bench.
+        prog = [dict(op=cfg.OP_EMBED, src0=cfg.addr(cfg.RGN_HBM, x_addr + i),
+                     dst=cfg.addr(cfg.RGN_ACT, i)) for i in range(0, k, cfg.D_MODEL * 2)]
+        prog += [dict(op=cfg.OP_GEMM, m=1, k=k, n=n, src0=cfg.addr(cfg.RGN_ACT, 0),
+                      src1=cfg.addr(cfg.RGN_HBM, w_addr), src2=cfg.addr(cfg.RGN_HBM, s_addr),
+                      dst=cfg.addr(cfg.RGN_SCRATCH, SCR_LOGITS)), dict(op=cfg.OP_END)]
+        mem.write(prog_addr, b"".join(cfg.INSTR.pack(**ins).to_bytes(32, "little") for ins in prog))
+        await ax.write(0x10, prog_addr)
+        await ax.write(0x18, len(prog))
+        await ax.write(0x04, 1)
+        await ax.write(0x08, 1)
+        await ax.write(0x00, 1)
+        await env.domain.wait_until(lambda: env.irq.rises, timeout=50_000, what="projection commit")
+        got = peek_act(env.dut, cfg.RGN_SCRATCH, SCR_LOGITS, n * 2, "<i2")
+        np.testing.assert_array_equal(got, golden.gemm(x[None], w, scales, cfg.OUT_VEC)[0])
+        assert not env.hbm.errors, env.hbm.errors
+        tiles, active = await ax.read(0x48), await ax.read(0x50)
+        assert tiles == (k // cfg.ARR_R) * (n // cfg.ARR_C)
+        self.profile.add("projection", kernel_cycles=await ax.read(0x40), tiles=tiles,
+                         stream_cycles=active, ws_stall=await ax.read(0x60))

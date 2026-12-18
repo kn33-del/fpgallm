@@ -116,6 +116,21 @@ class T4ActBuf(T4Base):
 
 
 @pyuvm.test()
+class T4ActivationReplay(T4Base):
+    """T1 decode reuses the same vector without gaps between zero-stride rows."""
+    env_cls = T4FastEnv
+
+    async def body(self):
+        beats = rand_beats(self.env.rng, 64)
+        await self.wr("mm_c", beats, cfg.RGN_ACT, 0x400, len(beats))
+        r = await self.rd("mm_a", cfg.RGN_ACT, 0x400, len(beats), 8, 0)
+        span = r["last_cycle"] - r["first_cycle"] + 1
+        self.expect(r["beats"] == beats * 8, "zero-stride replay mismatch")
+        self.expect(span == len(beats) * 8, f"activation replay took {span} cycles for 512 beats")
+        self.profile.add("replay", cycles=span, beats=len(r["beats"]))
+
+
+@pyuvm.test()
 class T4NarrowHbm(T4Base):
     """Narrow HBM writes/reads: several PCs, 4 KB-boundary-crossing bursts, 2D, >64-beat rows."""
 
