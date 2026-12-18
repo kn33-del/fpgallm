@@ -402,9 +402,7 @@ module rope_unit
   localparam int HEADS = N_HEADS + 2*N_KV_HEADS;
   localparam int VEC_BEATS = HEAD_VEC_BYTES / BEAT_BYTES;
   localparam int COEFF_BEATS = COEFF_BYTES / BEAT_BYTES;
-  localparam int ROT_LANES = 4;  // HEAD_DIM is a multiple of 32
-  localparam int ROT_GROUPS = PAIRS / ROT_LANES;
-  localparam int GROUP_W = (ROT_GROUPS > 1) ? $clog2(ROT_GROUPS) : 1;
+  localparam int PAIR_W = (PAIRS > 1) ? $clog2(PAIRS) : 1;
   localparam int HEAD_W = (HEADS > 1) ? $clog2(HEADS) : 1;
   localparam int READ_BEAT_W = ($clog2(VEC_BEATS) > 0) ? $clog2(VEC_BEATS) : 1;
   localparam int WRITE_BEAT_W = ($clog2(HEAD_BEATS) > 0) ? $clog2(HEAD_BEATS) : 1;
@@ -415,15 +413,16 @@ module rope_unit
   state_e state;
   logic [15:0] position;
   logic [HEAD_W-1:0] head;
-  logic [GROUP_W-1:0] rot_group, result_group;
-  logic result_valid;
+  logic [PAIR_W-1:0] pair_idx;
   logic [READ_BEAT_W-1:0] read_beat;
   logic [WRITE_BEAT_W-1:0] write_beat;
   logic [COEFF_BYTES*8-1:0] coeffs;
   logic [HEAD_DIM*VEC_W-1:0] input_head;
   logic [HEAD_DIM*DATA_W-1:0] output_head;
   logic committed;
-  logic [ROT_LANES-1:0][DATA_W-1:0] rounded_lo, rounded_hi;
+  logic signed [VEC_W-1:0] x0, x1;
+  logic signed [15:0] cos_coeff, sin_coeff;
+  logic signed [32:0] y0, y1;
 
   function automatic logic [DATA_W-1:0] round_i8(input logic signed [32:0] value);
     localparam int SHIFT = QKV_FRAC + COEFF_FRAC;
@@ -434,33 +433,17 @@ module rope_unit
     return (rounded > 127) ? 8'h7f : DATA_W'(rounded);
   endfunction
 
-  // Register the rotations before rounding. The last group is packed on
-  // the write-request cycle, before the first data beat can be accepted.
-  for (genvar i = 0; i < ROT_LANES; i++) begin : g_rot
-    wire [31:0] pair_idx = int'(rot_group)*ROT_LANES + i;
-    wire signed [VEC_W-1:0] x0 = input_head[pair_idx*VEC_W +: VEC_W];
-    wire signed [VEC_W-1:0] x1 = input_head[(pair_idx+PAIRS)*VEC_W +: VEC_W];
-    wire signed [15:0] cos_coeff = coeffs[pair_idx*16 +: 16];
-    wire signed [15:0] sin_coeff = coeffs[(pair_idx+PAIRS)*16 +: 16];
-    logic signed [32:0] y0, y1;
-    always_ff @(posedge clk) begin
-      if (state == ROTATE) begin
-        if (position == 0 || int'(head) >= N_HEADS+N_KV_HEADS) begin
-          y0 <= 33'(x0) <<< COEFF_FRAC;
-          y1 <= 33'(x1) <<< COEFF_FRAC;
-        end else begin
-          y0 <= x0*cos_coeff - x1*sin_coeff;
-          y1 <= x0*sin_coeff + x1*cos_coeff;
-        end
-      end
-    end
-    assign rounded_lo[i] = round_i8(y0);
-    assign rounded_hi[i] = round_i8(y1);
-  end
-  always_ff @(posedge clk) begin
-    if (result_valid) begin
-      output_head[int'(result_group)*ROT_LANES*DATA_W +: ROT_LANES*DATA_W] <= rounded_lo;
-      output_head[(int'(result_group)*ROT_LANES+PAIRS)*DATA_W +: ROT_LANES*DATA_W] <= rounded_hi;
+  assign x0 = $signed(input_head[int'(pair_idx)*VEC_W +: VEC_W]);
+  assign x1 = $signed(input_head[(int'(pair_idx)+PAIRS)*VEC_W +: VEC_W]);
+  assign cos_coeff = $signed(coeffs[int'(pair_idx)*16 +: 16]);
+  assign sin_coeff = $signed(coeffs[(int'(pair_idx)+PAIRS)*16 +: 16]);
+  always_comb begin
+    if (position == 0 || int'(head) >= N_HEADS+N_KV_HEADS) begin
+      y0 = 33'(x0) <<< COEFF_FRAC;
+      y1 = 33'(x1) <<< COEFF_FRAC;
+    end else begin
+      y0 = x0*cos_coeff - x1*sin_coeff;
+      y1 = x0*sin_coeff + x1*cos_coeff;
     end
   end
 
@@ -482,17 +465,14 @@ module rope_unit
       state <= IDLE;
       position <= '0;
       head <= '0;
-      rot_group <= '0;
-      result_group <= '0;
-      result_valid <= 1'b0;
+      pair_idx <= '0;
       read_beat <= '0;
       write_beat <= '0;
       coeffs <= '0;
       input_head <= '0;
+      output_head <= '0;
       committed <= 1'b0;
     end else begin
-      result_valid <= state == ROTATE;
-      result_group <= rot_group;
       case (state)
         IDLE: if (start) begin
           position <= pos;
@@ -515,13 +495,15 @@ module rope_unit
           read_beat <= read_beat + 1'b1;
           if (rd.last) begin
             read_beat <= '0;
-            rot_group <= '0;
+            pair_idx <= '0;
             state <= ROTATE;
           end
         end
         ROTATE: begin
-          if (int'(rot_group) == ROT_GROUPS-1) state <= WRITE_REQ;
-          else rot_group <= rot_group + 1'b1;
+          output_head[int'(pair_idx)*DATA_W +: DATA_W] <= round_i8(y0);
+          output_head[(int'(pair_idx)+PAIRS)*DATA_W +: DATA_W] <= round_i8(y1);
+          if (int'(pair_idx) == PAIRS-1) state <= WRITE_REQ;
+          else pair_idx <= pair_idx + 1'b1;
         end
         WRITE_REQ: if (wr.req_ready) begin
           write_beat <= '0;
@@ -562,13 +544,7 @@ module softmax_unit
 );
   localparam int IN_LANES = BEAT_W / VEC_W;
   localparam int OUT_LANES = BEAT_W / DATA_W;
-  // Four scores per group fit a 68-bit BRAM word. All indices below count
-  // groups, including the partially populated group at the end of a prefix.
-  localparam int LANES = 4;
-  localparam int GROUPS = (MAX_SEQ + LANES-1) / LANES;
-  localparam int INDEX_W = (GROUPS > 1) ? $clog2(GROUPS) : 1;
-  localparam int IN_GROUPS = IN_LANES / LANES;
-  localparam int OUT_GROUPS = OUT_LANES / LANES;
+  localparam int INDEX_W = (MAX_SEQ > 1) ? $clog2(MAX_SEQ) : 1;
   localparam int EXP_FRAC = 16;
   localparam int EXP_W = EXP_FRAC + 1;
   localparam int SUM_W = $clog2(MAX_SEQ+1) + EXP_FRAC;
@@ -576,22 +552,23 @@ module softmax_unit
   localparam int LUT_STEP_FRAC = SCORE_FRAC - 2;
   localparam int INTERP_W = EXP_W + LUT_STEP_FRAC;
   typedef enum logic [3:0] {
-    IDLE, READ_REQ, READ_BEAT, SCAN, SUM_DRAIN, WRITE_REQ,
-    PROBS, WRITE_BEAT, COMMIT, FINISH
+    IDLE, READ_REQ, READ_BEAT, SCAN, WRITE_REQ,
+    PROB_READ, PROB_INIT, DIVIDE, WRITE_BEAT, COMMIT, FINISH
   } state_e;
   state_e state;
   logic sum_pass;
   logic [15:0] length;
-  logic [INDEX_W-1:0] index, last_group, delta_idx, exp_idx, read_idx;
+  logic [INDEX_W-1:0] index;
+  logic last_element;
   logic [BEAT_W-1:0] score_beat, prob_beat;
-  logic signed [VEC_W-1:0] max_score, group_max, score [LANES];
-  logic [LANES-1:0][VEC_W:0] delta;
-  logic [LANES-1:0][EXP_W-1:0] exp_value, selected_exp;
-  logic delta_valid, exp_valid, read_done, prob_read;
-  (* ram_style = "block" *) logic [LANES*EXP_W-1:0] exp_mem [GROUPS];
-  logic [SUM_W-1:0] exp_sum, group_sum;
-  logic [8:0] div_valid;
-  logic [LANES-1:0][DATA_W-1:0] probabilities;
+  logic signed [VEC_W-1:0] max_score, score;
+  logic [VEC_W:0] delta;
+  logic [EXP_W-1:0] exp_value, selected_exp;
+  (* ram_style = "block" *) logic [EXP_W-1:0] exp_mem [MAX_SEQ];
+  logic [SUM_W-1:0] exp_sum;
+  logic [DIV_W-1:0] remainder, trial;
+  logic [2:0] bit_idx;
+  logic [6:0] quotient, next_quotient;
 
   // exp(-i/4) in Q16, rounded to nearest. Interpolate inside each interval.
   localparam logic [EXP_W-1:0] EXP_LUT [0:64] = '{
@@ -622,55 +599,14 @@ module softmax_unit
     return hi - EXP_W'(correction >> LUT_STEP_FRAC);
   endfunction
 
-  function automatic logic signed [VEC_W-1:0] max2(input logic signed [VEC_W-1:0] a, b);
-    return a > b ? a : b;
-  endfunction
-
-  // Mask padding separately in each pass. In particular, a real maximum
-  // of -32768 must not give the padded lanes a nonzero exponential.
-  for (genvar i = 0; i < LANES; i++) begin : g_scan
-    wire present = int'(index)*LANES + i < int'(length);
-    assign score[i] = present
-        ? $signed(score_beat[((int'(index)%IN_GROUPS)*LANES+i)*VEC_W +: VEC_W])
-        : $signed({1'b1, {(VEC_W-1){1'b0}}});
-    always_ff @(posedge clk) begin
-      if (state == SCAN && sum_pass)
-        delta[i] <= present ? $unsigned((VEC_W+1)'(max_score) - (VEC_W+1)'(score[i])) : '1;
-      if (delta_valid) exp_value[i] <= exp_neg(delta[i]);
-    end
-  end
-  assign group_max = max2(max2(score[0], score[1]), max2(score[2], score[3]));
-  assign group_sum = (SUM_W'(exp_value[0]) + SUM_W'(exp_value[1]))
-                   + (SUM_W'(exp_value[2]) + SUM_W'(exp_value[3]));
-
-  // The denominator is constant for the whole head. One registered restoring
-  // step per quotient bit gives exact round(127*exp/sum) every clock after
-  // fill. Stop all stages together while the packed write beat is pending.
-  assign prob_read = state == PROBS && !read_done;
-  always_ff @(posedge clk) begin
-    if (exp_valid) exp_mem[exp_idx] <= exp_value;
-    if (prob_read) selected_exp <= exp_mem[read_idx];
-  end
-  for (genvar i = 0; i < LANES; i++) begin : g_div
-    logic [DIV_W-1:0] rem [8];
-    logic [6:0] quot [8];
-    assign quot[0] = '0;
-    always_ff @(posedge clk) begin
-      if (state == PROBS && div_valid[0])
-        rem[0] <= (DIV_W'(selected_exp[i]) << 7) - DIV_W'(selected_exp[i])
-                + (DIV_W'(exp_sum) >> 1);
-    end
-    for (genvar b = 0; b < 7; b++) begin : g_bit
-      wire [DIV_W-1:0] trial = DIV_W'(exp_sum) << (6-b);
-      wire [DIV_W:0] diff = {1'b0, rem[b]} - {1'b0, trial};
-      always_ff @(posedge clk) begin
-        if (state == PROBS && div_valid[b+1]) begin
-          rem[b+1] <= diff[DIV_W] ? rem[b] : diff[DIV_W-1:0];
-          quot[b+1] <= {quot[b][5:0], !diff[DIV_W]};
-        end
-      end
-    end
-    assign probabilities[i] = {1'b0, quot[7]};
+  assign score = $signed(score_beat[(int'(index) % IN_LANES)*VEC_W +: VEC_W]);
+  assign delta = $unsigned((VEC_W+1)'(max_score) - (VEC_W+1)'(score));
+  assign exp_value = exp_neg(delta);
+  assign trial = DIV_W'(exp_sum) << bit_idx;
+  assign last_element = (16'(index) == length-16'd1);
+  always_comb begin
+    next_quotient = quotient;
+    next_quotient[bit_idx] = (remainder >= trial);
   end
 
   assign rd.req = linear_req(SRC, (int'(length) + IN_LANES-1) / IN_LANES);
@@ -680,8 +616,14 @@ module softmax_unit
   assign wr.req_valid = (state == WRITE_REQ);
   assign wr.data = prob_beat;
   assign wr.valid = (state == WRITE_BEAT);
-  assign wr.last = wr.valid && index == last_group;
+  assign wr.last = wr.valid && last_element;
   assign done = (state == FINISH);
+
+  // One synchronous read port. Only initialized entries (index < len) are read.
+  always_ff @(posedge clk) begin
+    if (state == SCAN && sum_pass) exp_mem[index] <= exp_value;
+    if (state == PROB_READ) selected_exp <= exp_mem[index];
+  end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -693,35 +635,19 @@ module softmax_unit
       prob_beat <= '0;
       max_score <= '0;
       exp_sum <= '0;
-      last_group <= '0;
-      delta_valid <= 1'b0;
-      exp_valid <= 1'b0;
-      delta_idx <= '0;
-      exp_idx <= '0;
-      div_valid <= '0;
-      read_idx <= '0;
-      read_done <= 1'b0;
+      remainder <= '0;
+      bit_idx <= '0;
+      quotient <= '0;
     end else begin
-      delta_valid <= state == SCAN && sum_pass;
-      delta_idx <= index;
-      exp_valid <= delta_valid;
-      exp_idx <= delta_idx;
-      if (exp_valid) exp_sum <= exp_sum + group_sum;
-
       case (state)
         IDLE: if (start) begin
           length <= len;
-          last_group <= INDEX_W'((int'(len)-1)/LANES);
           index <= '0;
-          read_idx <= '0;
-          read_done <= 1'b0;
-          div_valid <= '0;
           sum_pass <= 1'b0;
           max_score <= {1'b1, {(VEC_W-1){1'b0}}};
           exp_sum <= '0;
-          // With one causal position the probability is exactly one.
-          prob_beat <= len == 16'd1 ? BEAT_W'(127) : '0;
-          state <= len == 16'd1 ? WRITE_REQ : READ_REQ;
+          prob_beat <= '0;
+          state <= READ_REQ;
         end
         READ_REQ: if (rd.req_ready) state <= READ_BEAT;
         READ_BEAT: if (rd.valid) begin
@@ -729,36 +655,45 @@ module softmax_unit
           state <= SCAN;
         end
         SCAN: begin
-          if (!sum_pass && group_max > max_score) max_score <= group_max;
-          if (index == last_group) begin
+          if (sum_pass) exp_sum <= exp_sum + SUM_W'(exp_value);
+          else if (score > max_score) max_score <= score;
+          if (last_element) begin
             index <= '0;
-            state <= sum_pass ? SUM_DRAIN : READ_REQ;
+            state <= sum_pass ? WRITE_REQ : READ_REQ;
             sum_pass <= 1'b1;
           end else begin
             index <= index + 1'b1;
-            if (int'(index) % IN_GROUPS == IN_GROUPS-1) state <= READ_BEAT;
+            if (int'(index) % IN_LANES == IN_LANES-1) state <= READ_BEAT;
           end
         end
-        SUM_DRAIN: if (exp_valid && exp_idx == last_group) state <= WRITE_REQ;
-        WRITE_REQ: if (wr.req_ready) state <= length == 16'd1 ? WRITE_BEAT : PROBS;
-        PROBS: begin
-          div_valid <= {div_valid[7:0], prob_read};
-          if (prob_read) begin
-            if (read_idx == last_group) read_done <= 1'b1;
-            else read_idx <= read_idx + 1'b1;
-          end
-          if (div_valid[8]) begin
-            prob_beat[(int'(index)%OUT_GROUPS)*LANES*DATA_W +: LANES*DATA_W] <= probabilities;
-            if (index == last_group || int'(index)%OUT_GROUPS == OUT_GROUPS-1) state <= WRITE_BEAT;
-            else index <= index + 1'b1;
-          end
+        WRITE_REQ: if (wr.req_ready) state <= PROB_READ;
+        PROB_READ: state <= PROB_INIT;
+        PROB_INIT: begin
+          // Round 127*exp/sum with one seven-cycle restoring divider.
+          remainder <= (DIV_W'(selected_exp) << 7) - DIV_W'(selected_exp)
+                       + (DIV_W'(exp_sum) >> 1);
+          bit_idx <= 3'd6;
+          quotient <= '0;
+          state <= DIVIDE;
+        end
+        DIVIDE: begin
+          if (remainder >= trial) remainder <= remainder - trial;
+          quotient <= next_quotient;
+          if (bit_idx == 0) begin
+            prob_beat[(int'(index) % OUT_LANES)*DATA_W +: DATA_W] <= {1'b0, next_quotient};
+            if (last_element || int'(index) % OUT_LANES == OUT_LANES-1) state <= WRITE_BEAT;
+            else begin
+              index <= index + 1'b1;
+              state <= PROB_READ;
+            end
+          end else bit_idx <= bit_idx - 1'b1;
         end
         WRITE_BEAT: if (wr.ready) begin
-          if (index == last_group) state <= wr.done ? FINISH : COMMIT;
+          if (last_element) state <= wr.done ? FINISH : COMMIT;
           else begin
             index <= index + 1'b1;
             prob_beat <= '0;
-            state <= PROBS;
+            state <= PROB_READ;
           end
         end
         COMMIT: if (wr.done) state <= FINISH;

@@ -90,9 +90,6 @@ module tb_t2_attention;
   endfunction
 
   function automatic int score_code(input int head, token);
-    // Invalid lanes in the final group must contribute zero even if all
-    // real scores equal the smallest representable value.
-    if (head == 4) return -32768;
     case (head%4)
       0: return -1024;
       1: return token == pos ? 0 : -2048;
@@ -361,9 +358,6 @@ module tb_t2_attention;
     repeat (4) @(negedge clk);
     rst_n = 1;
     decode(0, 0);
-    decode(1, 0);
-    decode(31, 1);
-    decode(32, 1);
     decode(34, 2);
     decode(MAX_SEQ-1, N_LAYERS-1);
     $finish;

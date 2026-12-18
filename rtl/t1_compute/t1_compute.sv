@@ -18,15 +18,13 @@ module mm_engine import llm_pkg::*; #(
   logic arr_a_valid, arr_w_load, arr_stall;
   logic [C-1:0][ACC_W-1:0] psum, acc_out;
   logic psum_valid, psum_ready, acc_valid, acc_ready;
-  logic first_k, last_k, last_row, last_c_tile;
+  logic first_k, last_k;
   logic [15:0] m_idx, out_m_idx, m_rows;
   logic [LATENCY-1:0] first_pipe, last_pipe;
   logic [15:0] m_pipe [LATENCY];
   logic [C-1:0][SCALE_W-1:0] scales;
   logic scales_valid;
   mm_out_e out_fmt;
-
-  assign last_row = (out_m_idx == m_rows - 16'd1);
 
   // Exactly one module owns each write-interface signal.
   mm_ctrl #(.R(R), .C(C), .M_MAX(M_MAX)) u_ctrl (
@@ -35,7 +33,6 @@ module mm_engine import llm_pkg::*; #(
     .c_req_ready(c_wr.req_ready), .c_wr_done(c_wr.done),
     .arr_a, .arr_a_valid, .arr_w, .arr_w_load,
     .arr_stall, .psum_ready,
-    .tile_taken(acc_valid && acc_ready && last_row), .last_c_tile,
     .acc_clear(first_k), .acc_last(last_k), .acc_m_idx(m_idx),
     .m_rows, .scales, .scales_valid, .out_fmt
   );
@@ -68,7 +65,7 @@ module mm_engine import llm_pkg::*; #(
   );
   mm_requant #(.C(C), .SHIFT(REQUANT_SHIFT)) u_rq (
     .clk, .rst_n, .acc(acc_out), .acc_valid, .acc_ready,
-    .acc_last(last_row && last_c_tile),
+    .acc_last(out_m_idx == m_rows - 16'd1),
     .scales, .scales_valid, .fmt(out_fmt),
     .wr_data(c_wr.data), .wr_valid(c_wr.valid),
     .wr_ready(c_wr.ready), .wr_last(c_wr.last)
@@ -319,14 +316,12 @@ module mm_requant import llm_pkg::*; #(
   logic output_available, product_advance, output_finish;
   logic signed [PW:0] rounded [C];
   function automatic logic signed [PW:0] round_scaled(input logic signed [PW-1:0] p);
-    // Arithmetic shift rounds down. Bias negative products by half minus
-    // one so exact ties still round away from zero, with one wide add.
-    localparam logic signed [PW:0] HALF = (PW+1)'(1) <<< ((SHIFT > 0) ? SHIFT-1 : 0);
-    logic signed [PW:0] extended, bias;
+    logic signed [PW:0] extended;
+    logic [PW:0] magnitude;
     extended = {p[PW-1], p};
-    if (SHIFT == 0) return extended;
-    bias = p[PW-1] ? HALF - (PW+1)'(1) : HALF;
-    return (extended + bias) >>> SHIFT;
+    magnitude = (extended < 0) ? $unsigned(-extended) : $unsigned(extended);
+    if (SHIFT > 0) magnitude = (magnitude + ((PW+1)'(1) << ((SHIFT > 0) ? SHIFT-1 : 0))) >> SHIFT;
+    return (extended < 0) ? -$signed(magnitude) : $signed(magnitude);
   endfunction
   for (genvar c = 0; c < C; c++) begin : g_round
     assign rounded[c] = round_scaled(products[c]);
@@ -403,9 +398,9 @@ module mm_requant import llm_pkg::*; #(
 `endif
 endmodule
 
-// n_tile -> k_tile -> m_row. Decode streams all N tiles through the array
-// without draining between tiles. Prefill retains each B tile for M inputs
-// and writes one strided C request per tile.
+// n_tile -> k_tile -> m_row. Decode reads A as one contiguous stream per
+// n_tile. Prefill reads one K-slice across M rows using a strided request and
+// retains each B tile for those M inputs. B is one linear request per command.
 module mm_ctrl import llm_pkg::*; #(
   parameter int R = ARR_R,
   parameter int C = ARR_C,
@@ -422,8 +417,6 @@ module mm_ctrl import llm_pkg::*; #(
   output logic [R-1:0][C-1:0][DATA_W-1:0] arr_w,
   output logic arr_w_load, arr_stall,
   input logic psum_ready,
-  input logic tile_taken,
-  output logic last_c_tile,
   output logic acc_clear, acc_last,
   output logic [15:0] acc_m_idx, m_rows,
   output logic [C-1:0][SCALE_W-1:0] scales,
@@ -439,15 +432,8 @@ module mm_ctrl import llm_pkg::*; #(
   mm_cmd_t q;
   logic [15:0] k_tiles, n_tiles, kt, nt, mr;
   logic [31:0] a_stride, c_stride, c_tile_bytes, c_tile_beats;
-  logic b_requested, b_active, a_active, c_requested, stream_decode;
+  logic b_requested, b_active, a_active, s_requested, c_requested, s_loaded;
   logic write_done_seen;
-  // Reserve an entire scale burst before issuing it. Holding off a scale
-  // response could block the weights behind it on the same HBM R channel.
-  localparam int SCALE_DEPTH = 32;
-  localparam int SCALE_BATCH = SCALE_DEPTH / 2;
-  localparam int SAW = $clog2(SCALE_DEPTH);
-  logic [15:0] s_tiles, out_nt, s_batch, scale_read_tile;
-  logic s_active, s_loaded, scale_fetch;
   logic [SCW-1:0] scale_beat;
   logic [SCALE_BEATS*BEAT_W-1:0] scale_buffer;
   logic [BEAT_W-1:0] a_buffer;
@@ -467,68 +453,27 @@ module mm_ctrl import llm_pkg::*; #(
   assign m_rows = q.m;
   assign out_fmt = q.out_fmt;
   assign scales = scale_buffer[C*SCALE_W-1:0];
-  assign scales_valid = s_loaded || q.out_fmt == OUT_ACC32;
-  assign last_c_tile = !stream_decode || out_nt == n_tiles-16'd1;
+  assign scales_valid = s_loaded;
   assign b_pop = issue && (mr == q.m-16'd1);
   assign a_rd.ready = (state == RUN) && a_active && (!a_full || issue);
   assign b_rd.ready = (state != IDLE) && b_active && (!b_full || b_pop);
-  assign s_rd.ready = s_active;
+  assign s_rd.ready = (state == N_SETUP) && s_requested && !s_loaded;
   assign a_take = a_rd.valid && a_rd.ready;
   assign b_take = b_rd.valid && b_rd.ready;
 
-  // Mask ragged K once on A, not again across the entire weight bus.
-  // Masking ragged N on B produces zero C padding in every output format.
+  // Packed lane 0 is least significant. Mask both ragged K and N edges even
+  // when padding bytes in memory are nonzero. Zero sums produce zero C padding.
   always_comb begin
     arr_a = '0;
     arr_w = '0;
     for (int r = 0; r < R; r++) begin
       if (int'(kt)*R+r < int'(q.k)) arr_a[r] = a_buffer[r*DATA_W +: DATA_W];
       for (int c = 0; c < C; c++) begin
-        if (int'(nt)*C+c < int'(q.n))
+        if (int'(kt)*R+r < int'(q.k) && int'(nt)*C+c < int'(q.n))
           arr_w[r][c] = b_buffer[(r*C+c)*DATA_W +: DATA_W];
       end
     end
   end
-
-  // s_tiles counts complete vectors received. out_nt follows the downstream
-  // requant handshake, which can lag the issue-side nt by many tiles.
-  assign scale_read_tile = out_nt + 16'(tile_taken);
-  assign scale_fetch = (!s_loaded || tile_taken) && scale_read_tile < s_tiles;
-  for (genvar i = 0; i < SCALE_BEATS; i++) begin : g_scale_bank
-    logic [BEAT_W-1:0] bank [SCALE_DEPTH];
-    always_ff @(posedge clk) begin
-      if (s_rd.valid && s_rd.ready && scale_beat == SCW'(i))
-        bank[SAW'(s_tiles)] <= s_rd.data;
-      if (scale_fetch) scale_buffer[i*BEAT_W +: BEAT_W] <= bank[SAW'(scale_read_tile)];
-    end
-  end
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      s_tiles <= '0;
-      out_nt <= '0;
-      scale_beat <= '0;
-      s_active <= 1'b0;
-      s_loaded <= 1'b0;
-    end else if (state == IDLE) begin
-      s_tiles <= '0;
-      out_nt <= '0;
-      scale_beat <= '0;
-      s_active <= 1'b0;
-      s_loaded <= 1'b0;
-    end else begin
-      if (s_rd.req_valid && s_rd.req_ready) s_active <= 1'b1;
-      if (s_rd.valid && s_rd.ready) begin
-        if (s_rd.last) s_active <= 1'b0;
-        if (scale_beat == SCW'(SCALE_BEATS-1)) begin
-          s_tiles <= s_tiles + 16'd1;
-          scale_beat <= '0;
-        end else scale_beat <= scale_beat + SCW'(1);
-      end
-      if (tile_taken) out_nt <= out_nt + 16'd1;
-      if (!s_loaded || tile_taken) s_loaded <= scale_fetch;
-    end
-  end
-
   always_comb begin
     c_tile_beats = 32'((C*DATA_W + BEAT_W-1)/BEAT_W);
     case (q.out_fmt)
@@ -539,13 +484,6 @@ module mm_ctrl import llm_pkg::*; #(
     c_tile_bytes = c_tile_beats * BEAT_BYTES;
     c_stride = 32'(n_tiles) * c_tile_bytes;
     a_stride = 32'(k_tiles) * BEAT_BYTES;
-    // A and scales need independent read servers. Preserve the serialized
-    // schedule for overlapping A/C ranges and nonstandard memory placements.
-    stream_decode = q.m == 16'd1 && q.a_base.rgn != RGN_HBM && q.c_base.rgn != RGN_HBM
-                 && (q.out_fmt == OUT_ACC32 || q.s_base.rgn == RGN_HBM)
-                 && (q.a_base.rgn != q.c_base.rgn
-                     || q.a_base.off + AXI_AW'(a_stride) <= q.c_base.off
-                     || q.c_base.off + AXI_AW'(c_stride) <= q.a_base.off);
     b_rd.req = '0;
     b_rd.req.base = q.b_base;
     b_rd.req.row_beats = k_tiles;
@@ -557,21 +495,15 @@ module mm_ctrl import llm_pkg::*; #(
     b_rd.req_valid = (state != IDLE) && !b_requested;
     s_rd.req = '0;
     s_rd.req.base = q.s_base;
-    s_batch = n_tiles - s_tiles;
-    if (s_batch > 16'(SCALE_BATCH)) s_batch = 16'(SCALE_BATCH);
-    if (!stream_decode) s_batch = 16'd1;
-    s_rd.req.base.off = q.s_base.off + AXI_AW'(int'(s_tiles)*SCALE_BEATS*BEAT_BYTES);
-    s_rd.req.row_beats = s_batch * 16'(SCALE_BEATS);
+    s_rd.req.base.off = q.s_base.off + AXI_AW'(int'(nt)*SCALE_BEATS*BEAT_BYTES);
+    s_rd.req.row_beats = 16'(SCALE_BEATS);
     s_rd.req.n_rows = 16'd1;
-    s_rd.req_valid = state != IDLE && !s_active && q.out_fmt != OUT_ACC32 && s_tiles < n_tiles
-                  && (stream_decode ? s_tiles - out_nt <= 16'(SCALE_DEPTH-SCALE_BATCH)
-                                    : state == N_SETUP && s_tiles == nt);
+    s_rd.req_valid = (state == N_SETUP) && !s_requested && q.out_fmt != OUT_ACC32;
     a_rd.req = '0;
     a_rd.req.base = q.a_base;
     if (q.m == 16'd1) begin
       a_rd.req.row_beats = k_tiles;
-      // Zero stride replays the same K-vector for each output tile.
-      a_rd.req.n_rows = stream_decode ? n_tiles : 16'd1;
+      a_rd.req.n_rows = 16'd1;
     end else begin
       a_rd.req.base.off = q.a_base.off + AXI_AW'(int'(kt)*BEAT_BYTES);
       a_rd.req.row_beats = 16'd1;
@@ -581,10 +513,10 @@ module mm_ctrl import llm_pkg::*; #(
     a_rd.req_valid = (state == A_REQ);
     c_req = '0;
     c_req.base = q.c_base;
-    if (!stream_decode) c_req.base.off = q.c_base.off + AXI_AW'(32'(nt)*c_tile_bytes);
+    c_req.base.off = q.c_base.off + AXI_AW'(32'(nt)*c_tile_bytes);
     c_req.row_beats = 16'(c_tile_beats);
-    c_req.n_rows = stream_decode ? n_tiles : q.m;
-    c_req.row_stride = stream_decode ? c_tile_bytes : c_stride;
+    c_req.n_rows = q.m;
+    c_req.row_stride = c_stride;
     c_req_valid = (state == N_SETUP) && !c_requested;
   end
   always_ff @(posedge clk or negedge rst_n) begin
@@ -601,8 +533,12 @@ module mm_ctrl import llm_pkg::*; #(
       a_active <= 1'b0;
       b_active <= 1'b0;
       b_requested <= 1'b0;
+      s_requested <= 1'b0;
       c_requested <= 1'b0;
+      s_loaded <= 1'b0;
       write_done_seen <= 1'b0;
+      scale_buffer <= '0;
+      scale_beat <= '0;
       a_buffer <= '0;
       b_buffer <= '0;
       cmd.done <= 1'b0;
@@ -617,6 +553,7 @@ module mm_ctrl import llm_pkg::*; #(
         b_active <= 1'b1;
       end
       if (a_rd.req_valid && a_rd.req_ready) a_active <= 1'b1;
+      if (s_rd.req_valid && s_rd.req_ready) s_requested <= 1'b1;
       if (c_req_valid && c_req_ready) c_requested <= 1'b1;
       if (c_wr_done && c_requested) write_done_seen <= 1'b1;
       if (issue) a_full <= 1'b0;
@@ -630,6 +567,11 @@ module mm_ctrl import llm_pkg::*; #(
         b_buffer <= b_rd.data;
         b_full <= 1'b1;
         if (b_rd.last) b_active <= 1'b0;
+      end
+      if (s_rd.valid && s_rd.ready) begin
+        scale_buffer[int'(scale_beat)*BEAT_W +: BEAT_W] <= s_rd.data;
+        if (int'(scale_beat) == SCALE_BEATS-1) s_loaded <= 1'b1;
+        else scale_beat <= scale_beat + SCW'(1);
       end
       if (issue) issued_slices <= issued_slices + 64'd1;
       if (state == RUN && !arr_stall && !(a_full && b_full))
@@ -648,27 +590,24 @@ module mm_ctrl import llm_pkg::*; #(
           a_active <= 1'b0;
           b_active <= 1'b0;
           b_requested <= 1'b0;
+          s_requested <= 1'b0;
           c_requested <= 1'b0;
+          s_loaded <= (cmd.cmd.out_fmt == OUT_ACC32);
+          scale_beat <= '0;
+          scale_buffer <= '0;
           write_done_seen <= 1'b0;
           issued_slices <= '0;
           operand_wait_cycles <= '0;
           backpressure_cycles <= '0;
           state <= N_SETUP;
         end
-        // For a shared read server, let the scale request acquire it first.
-        // Its data can arrive while the array is filling.
-        N_SETUP: if (b_requested && c_requested && (stream_decode || s_active || scales_valid))
-          state <= A_REQ;
+        N_SETUP: if (b_requested && c_requested && s_loaded) state <= A_REQ;
         A_REQ: if (a_rd.req_ready) state <= RUN;
         RUN: if (issue) begin
           if (mr == q.m-16'd1) begin
             mr <= '0;
-            if (kt == k_tiles-16'd1) begin
-              if (stream_decode && nt != n_tiles-16'd1) begin
-                nt <= nt + 16'd1;
-                kt <= '0;
-              end else state <= WAIT_OUTPUT;
-            end else begin
+            if (kt == k_tiles-16'd1) state <= WAIT_OUTPUT;
+            else begin
               kt <= kt + 16'd1;
               if (q.m != 16'd1) state <= A_REQ;
             end
@@ -683,7 +622,11 @@ module mm_ctrl import llm_pkg::*; #(
             nt <= nt + 16'd1;
             kt <= '0;
             mr <= '0;
+            s_requested <= 1'b0;
             c_requested <= 1'b0;
+            s_loaded <= (q.out_fmt == OUT_ACC32);
+            scale_beat <= '0;
+            scale_buffer <= '0;
             write_done_seen <= 1'b0;
             state <= N_SETUP;
           end

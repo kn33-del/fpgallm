@@ -40,27 +40,3 @@ the next rising edge will see them.
 Wide (B-operand) addresses are per-PC bytes per the `llm_pkg` contract. The unit
 benches store a tile contiguously at logical byte = per-PC byte * 32. The top bench
 uses the real 32-PC layout.
-
-## Decode performance checks
-
-Run `PYTHONHASHSEED=0 python3 verif/run.py --seed 1` to reproduce the simulation
-profiles. The hash seed fixes the per-port backpressure patterns. The table
-compares RTL at `63e2e32` with the streaming datapaths using the same workloads
-and Verilator 5.054. All measurements are cycles. The unit tests use different
-memory or compute models, so their speedups cannot be combined.
-
-| Test and measurement | Before | After |
-| --- | ---: | ---: |
-| `TopDecode3Tokens`, mean cycles per token on `LLM_TINY` | 12,475 | 4,306 |
-| `TopProjection`, 2048 × 2048 GEMV with input DMA and 32-port AXI HBM | 13,517 | 4,848 |
-| `T1ProfileGemv`, 2048 × 2048 GEMV with ideal memory | 9,265 | 4,171 |
-| `T2AttnLastSlot`, 32 heads at position 2047 with modeled GEMMs | 738,237 | 65,642 |
-| `T3MlpBlock`, SwiGLU with modeled GEMMs | 7,460 | 2,324 |
-| `T4ActivationReplay`, first to last beat of eight 64-beat rows | 702 | 512 |
-
-`T1StreamingTiles` exercises repeated scale-buffer wraparound and output stalls.
-`TopProjection` issues a scale read spanning a 4 KiB boundary while the same HBM
-port delivers weights. The test checks all 2048 outputs against the golden model.
-The scale buffer holds 32 tiles (4 KiB at the default width). RoPE and softmax
-each process four pairs or scores in parallel. Check resource use and clock
-frequency in Vivado before converting these cycle counts to board throughput.
