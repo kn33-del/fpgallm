@@ -807,6 +807,10 @@ endmodule
 
 // argmax over VOCAB logits: per-beat L-way compare tree, then running max + index. Ties -> lowest idx
 //   (match torch.argmax).
+// Timing: 3-stage pipeline (input regs -> compare tree -> tree regs -> running max). The single-cycle
+//   version (vec_unit op_count -> lane mask -> tree -> argmax_idx CE) was the worst path in the U55C
+//   build: 23 logic levels, 9.85 ns. vec_unit waits for `done` in DRAIN, so the 2 extra cycles of
+//   latency need no handshake change; `done` and `argmax_idx` still update on the same edge.
 module argmax import llm_pkg::*; #(parameter int L = 16) (
   input logic clk, rst_n,
   input logic start,
@@ -819,22 +823,35 @@ module argmax import llm_pkg::*; #(parameter int L = 16) (
   output logic [31:0] argmax_idx
 );
   localparam int TREE_L = 1 << $clog2(L);
+  localparam int IW = $clog2(TREE_L) > 0 ? $clog2(TREE_L) : 1;
   logic signed [VEC_W-1:0] value [2*TREE_L];
-  logic [31:0] index [2*TREE_L];
+  logic [IW-1:0] index [2*TREE_L];
   logic valid [2*TREE_L];
   logic have_max;
   logic signed [VEC_W-1:0] running_max;
   logic [31:0] offset;
+
+  // stage A: registered beat (breaks the in_count / x paths coming from vec_unit)
+  logic                     a_v, a_last;
+  logic [L-1:0][VEC_W-1:0]  a_x;
+  logic [$clog2(L+1)-1:0]   a_cnt;
+  logic [31:0]              a_off;
+  // stage B: registered tree result
+  logic                     b_v, b_last, b_valid;
+  logic signed [VEC_W-1:0]  b_val;
+  logic [IW-1:0]            b_idx;
+  logic [31:0]              b_off;
+
   assign in_ready = 1'b1;
   for (genvar i = 0; i < TREE_L; i++) begin : g_leaf
     if (i < L) begin : g_active
-      assign value[TREE_L+i] = $signed(x[i]);
-      assign valid[TREE_L+i] = i < in_count;
+      assign value[TREE_L+i] = $signed(a_x[i]);
+      assign valid[TREE_L+i] = i < a_cnt;
     end else begin : g_pad
       assign value[TREE_L+i] = '0;
       assign valid[TREE_L+i] = 1'b0;
     end
-    assign index[TREE_L+i] = 32'(i);
+    assign index[TREE_L+i] = IW'(i);
   end
   for (genvar i = 1; i < TREE_L; i++) begin : g_compare
     logic take_left;
@@ -843,8 +860,28 @@ module argmax import llm_pkg::*; #(parameter int L = 16) (
     assign index[i] = take_left ? index[2*i] : index[2*i+1];
     assign valid[i] = valid[2*i] || valid[2*i+1];
   end
+
+  // data registers: no reset (cheaper, easier to place); qualified by a_v / b_v
+  always_ff @(posedge clk) begin
+    if (in_valid && in_ready) begin
+      a_x <= x;
+      a_cnt <= in_count;
+      a_last <= in_last;
+      a_off <= offset;
+    end
+    if (a_v) begin
+      b_val <= value[1];
+      b_idx <= index[1];
+      b_valid <= valid[1];
+      b_last <= a_last;
+      b_off <= a_off;
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
+      a_v <= 1'b0;
+      b_v <= 1'b0;
       have_max <= 1'b0;
       running_max <= '0;
       offset <= '0;
@@ -853,17 +890,23 @@ module argmax import llm_pkg::*; #(parameter int L = 16) (
     end else begin
       done <= 1'b0;
       if (start) begin
+        a_v <= 1'b0;
+        b_v <= 1'b0;
         have_max <= 1'b0;
         offset <= '0;
         argmax_idx <= '0;
-      end else if (in_valid && in_ready) begin
-        if (valid[1] && (!have_max || value[1] > running_max)) begin
-          running_max <= value[1];
-          argmax_idx <= offset + index[1];
-          have_max <= 1'b1;
+      end else begin
+        a_v <= in_valid && in_ready;
+        b_v <= a_v;
+        if (in_valid && in_ready) offset <= offset + 32'(in_count);
+        if (b_v) begin
+          if (b_valid && (!have_max || b_val > running_max)) begin
+            running_max <= b_val;
+            argmax_idx <= b_off + 32'(b_idx);
+            have_max <= 1'b1;
+          end
+          done <= b_last;
         end
-        offset <= offset + 32'(in_count);
-        done <= in_last;
       end
     end
   end

@@ -109,6 +109,7 @@ module llm_top import llm_pkg::*; (
   mem_rd_if                  mm_a_rd   ();   // T1: activations, 1 beat = 32 int8 = one K-slice
   mem_rd_if                  mm_s_rd   ();   // T1: per-channel scales
   mem_rd_if #(.W(WSTREAM_W)) mm_b_rd   ();   // T1: weights/KV, 1 beat = one 32x32 tile
+  mem_rd_if #(.W(WSTREAM_W)) mm_b_rd_m ();   // same stream on the mem_subsys side of u_b_slice
   mem_wr_if                  mm_c_wr   ();   // T1: results
   mem_rd_if                  attn_rd   ();   // T2: rope/softmax operands
   mem_wr_if                  attn_wr   ();   // T2: rope/softmax results
@@ -192,6 +193,14 @@ module llm_top import llm_pkg::*; (
     .perf, .perf_clr, .hbm_base
   );
 
+  // Register slice on the 8192-bit weight stream (mem_subsys -> mm_engine). Lets the floorplan put
+  // u_mem (next to HBM, SLR0) and u_mm on different SLRs with a register on each side of the crossing.
+  rd_slice #(.W(WSTREAM_W)) u_b_slice (
+    .clk, .rst_n,
+    .c (mm_b_rd.server),     // faces mm_engine
+    .s (mm_b_rd_m.client)    // faces mem_subsys
+  );
+
   mem_subsys u_mem (
     .clk, .rst_n,
     .perf, .perf_clr, .hbm_base,
@@ -199,7 +208,7 @@ module llm_top import llm_pkg::*; (
     .ifetch_rd (ifetch_rd.server),
     .mm_a_rd   (mm_a_rd.server),
     .mm_s_rd   (mm_s_rd.server),
-    .mm_b_rd   (mm_b_rd.server),
+    .mm_b_rd   (mm_b_rd_m.server),
     .mm_c_wr   (mm_c_wr.server),
     .attn_rd   (attn_rd.server),
     .attn_wr   (attn_wr.server),
@@ -287,4 +296,53 @@ module mm_arb import llm_pkg::*; (
   always_ff @(posedge clk) if (rst_n && s.done)
     assert (busy && s.done_tag[3:2] != 2'd3) else $error("mm_arb: unexpected done (tag %h)", s.done_tag);
 `endif
+endmodule
+
+// =============================================================================
+// rd_slice: full-throughput register slice (2-entry skid buffer) for a mem_rd_if stream.
+//   data/valid/last and the ready back to the server are all registered, so nothing in the
+//   stream is combinational from one side to the other. The request channel passes straight
+//   through (narrow, rarely toggles). Adds one cycle of latency; beat order and `last` are kept.
+// =============================================================================
+module rd_slice #(parameter int W = llm_pkg::BEAT_W) (
+  input logic clk, rst_n,
+  mem_rd_if.server c,      // the client (consumer) connects here
+  mem_rd_if.client s       // the real server (memory) connects here
+);
+  logic         v0, v1, l0, l1;
+  logic [W-1:0] d0, d1;
+  logic         s_fire, out_free;
+
+  // request channel: straight through
+  assign s.req       = c.req;
+  assign s.req_valid = c.req_valid;
+  assign c.req_ready = s.req_ready;
+
+  assign s.ready  = !v1;                 // registered: depends only on the skid flop
+  assign s_fire   = s.valid && !v1;
+  assign out_free = !v0 || c.ready;      // main register can load this cycle
+
+  assign c.valid = v0;
+  assign c.data  = d0;
+  assign c.last  = l0;
+
+  always_ff @(posedge clk) begin         // data: no reset
+    if (out_free) begin
+      if (v1) begin d0 <= d1; l0 <= l1; end
+      else if (s_fire) begin d0 <= s.data; l0 <= s.last; end
+    end else if (s_fire) begin
+      d1 <= s.data; l1 <= s.last;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      v0 <= 1'b0; v1 <= 1'b0;
+    end else if (out_free) begin
+      v0 <= v1 || s_fire;
+      v1 <= 1'b0;
+    end else if (s_fire) begin
+      v1 <= 1'b1;
+    end
+  end
 endmodule
