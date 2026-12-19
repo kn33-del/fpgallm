@@ -11,7 +11,7 @@ package t2_attn_pkg;
   localparam int QKV_VEC_BYTES = QKV_ELEMENTS * VEC_W / 8;
   localparam int QKV_BYTES = QKV_ELEMENTS * DATA_W / 8;
   localparam int SCORE_BYTES = ((MAX_SEQ + ARR_C-1) / ARR_C) * ARR_C * VEC_W / 8;
-  localparam int PROB_BYTES = ((MAX_SEQ + ARR_R-1) / ARR_R) * BEAT_BYTES;
+  localparam int PROB_BYTES = ((MAX_SEQ + BEAT_BYTES-1) / BEAT_BYTES) * BEAT_BYTES;
   localparam int SCRATCH_BYTES = QKV_VEC_BYTES + QKV_BYTES + SCORE_BYTES
                                  + PROB_BYTES + D_MODEL * DATA_W / 8;
   localparam int COEFF_BYTES = HEAD_DIM * 16 / 8;
@@ -23,7 +23,7 @@ package t2_attn_pkg;
                              * ((QKV_ELEMENTS + ARR_C-1) / ARR_C) * TILE_PC_BYTES;
   localparam int SCALE_TILE_BYTES = ((ARR_C*SCALE_W + BEAT_W-1) / BEAT_W) * BEAT_BYTES;
   localparam int WO_SCALE_OFFSET = ((QKV_ELEMENTS + ARR_C-1) / ARR_C) * SCALE_TILE_BYTES;
-  // V cache: per-PC stride between its N tiles (k_tiles = MAX_SEQ/32 tiles each).
+  // V cache: per-PC stride between its N tiles (k_tiles = MAX_SEQ/ARR_R tiles each).
   localparam int V_N_TILE_STRIDE = ((MAX_SEQ + ARR_R-1) / ARR_R) * TILE_PC_BYTES;
   localparam int K_SCALE_BYTES = ((MAX_SEQ + ARR_C-1) / ARR_C) * SCALE_TILE_BYTES;
   localparam int V_SCALE_BYTES = ((HEAD_DIM + ARR_C-1) / ARR_C) * SCALE_TILE_BYTES;
@@ -51,8 +51,8 @@ module attn_unit
 #(
   parameter logic [AXI_AW-1:0] SCRATCH_BASE   = '0,
   // KV cache placement is fixed by llm_pkg::kv_pc_off (T4 kv_cache_mgr writes it there).
-  parameter logic [AXI_AW-1:0] KV_SCALE_BASE  = 34'h084000000,
-  parameter logic [AXI_AW-1:0] ROPE_BASE      = 34'h085000000
+  parameter logic [AXI_AW-1:0] KV_SCALE_BASE  = 34'h08C000000,
+  parameter logic [AXI_AW-1:0] ROPE_BASE      = 34'h08D000000
 )(
   input logic clk, rst_n,
   input attn_cmd_t cmd,
@@ -158,7 +158,7 @@ module attn_unit
     assert (D_MODEL == N_HEADS*HEAD_DIM && N_HEADS % N_KV_HEADS == 0
             && HEAD_DIM % 2 == 0 && VEC_W == 16 && DATA_W == 8 && MAX_SEQ < 65535)
       else $fatal(1, "Unsupported attention dimensions or element widths");
-    assert (ARR_R*DATA_W == BEAT_W && ARR_C == ARR_R
+    assert (ARR_C*DATA_W == BEAT_W && BEAT_W % (ARR_R*DATA_W) == 0
             && HEAD_DIM % ARR_C == 0 && HEAD_BYTES % BEAT_BYTES == 0
             && COEFF_BYTES % BEAT_BYTES == 0)
       else $fatal(1, "Attention requires beat-aligned heads and T1 tiles");

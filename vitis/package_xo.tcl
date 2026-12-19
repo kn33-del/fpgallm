@@ -5,6 +5,8 @@
 set model [expr {[llength $argv] > 0 ? [lindex $argv 0] : "LLM_TINYLLAMA"}]
 set root [file normalize [file dirname [info script]]/..]
 set out  $root/build/xo
+# Number of HBM AXI masters (must match llm_pkg::N_HBM and vitis/gen_kernel.py N).
+set n_hbm 16
 file delete -force $out
 file mkdir $out/src
 
@@ -36,7 +38,7 @@ set_property sdx_kernel_type rtl $core
 set_property ipi_drc {ignore_freq_hz true} $core
 set_property vitis_drc {ctrl_protocol ap_ctrl_hs} $core
 ipx::associate_bus_interfaces -busif s_axi_control -clock ap_clk $core
-for {set p 0} {$p < 32} {incr p} {
+for {set p 0} {$p < $n_hbm} {incr p} {
   ipx::associate_bus_interfaces -busif [format m%02d_axi $p] -clock ap_clk $core
 }
 ipx::associate_bus_interfaces -clock ap_clk -reset ap_rst_n $core
@@ -63,7 +65,7 @@ add_reg $ab n_instr      0x018 32
 add_reg $ab token_pos    0x01C 32
 add_reg $ab result_token 0x020 32
 add_reg $ab token_in     0x024 32
-for {set p 0} {$p < 32} {incr p} {
+for {set p 0} {$p < $n_hbm} {incr p} {
   add_reg $ab [format hbm%02d $p] [expr {0x100 + 8 * $p}] 64 [format m%02d_axi $p]
 }
 set_property core_revision 1 $core

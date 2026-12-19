@@ -68,25 +68,28 @@ package llm_pkg;
 
   // ---------------------------------------------------------------------------
   // Compute array. ARR_R = K-slice depth, ARR_C = N-slice width (output channels).
-  // Decode (M=1) at 1024 MAC/cycle needs 1024 fresh weight bytes/cycle
-  // = 8192 bits = all 32 HBM ports x 256 b. That equality is the whole design.
+  // Decode (M=1) at ARR_R*ARR_C MAC/cycle needs ARR_R*ARR_C fresh weight bytes/cycle
+  // = one 256-b row from each of N_HBM ports. That equality is the whole design, so ARR_R == N_HBM.
+  // hbm16: 16 ports x 256 b = 4096 b/cycle -> 16x32 array (512 MAC/cycle). Halves the wide
+  // weight path and the array vs the 32-port build, which failed routing (congestion level 7).
+  // One activation beat (32 int8) = two K-slices of 16.
   // ---------------------------------------------------------------------------
-  parameter int ARR_R = 32;
+  parameter int ARR_R = 16;
   parameter int ARR_C = 32;
 
   // ---------------------------------------------------------------------------
   // PLANNING BUDGET (no board yet -- replace with measured numbers on bring-up)
   //   Single clock domain: kernel + HBM AXI ports both at KERNEL_MHZ. No 450 MHz domain in baseline.
-  //   Port ceiling   = 32 ports x 32 B x 300 MHz = 307 GB/s
-  //   Planning BW    = 280 GB/s (~91% of port ceiling; ~61% of 460 GB/s HBM spec)
-  //   Array demand   = ARR_R*ARR_C B/cycle x 300 MHz = 307 GB/s  -> array matched to ports, keep 32x32
-  //   Expected decode, Llama-3.2-1B W8 (~1.24 GB/token): 280 / 1.24 ~= 225 tok/s
+  //   Port ceiling   = 16 ports x 32 B x 300 MHz = 154 GB/s (102 GB/s at 200 MHz)
+  //   Planning BW    = 140 GB/s (~91% of port ceiling)
+  //   Array demand   = ARR_R*ARR_C B/cycle x 300 MHz = 154 GB/s  -> array matched to ports (16x32)
+  //   Expected decode, TinyLlama W8 (~1.03 GB/token): 140 / 1.03 ~= 135 tok/s at 300 MHz
   //   Utilization metric we report: delivered weight GB/s / PORT_CEIL_GBPS (say so explicitly).
   //   Stretch (post-baseline): streamer at 450 MHz + async FIFO -> ~400 GB/s, ~1.4x.
   // ---------------------------------------------------------------------------
   parameter int KERNEL_MHZ     = 300;
-  parameter int PORT_CEIL_GBPS = 307;
-  parameter int PLAN_HBM_GBPS  = 280;
+  parameter int PORT_CEIL_GBPS = 154;
+  parameter int PLAN_HBM_GBPS  = 140;
 
   // ---------------------------------------------------------------------------
   // Memory
@@ -95,9 +98,9 @@ package llm_pkg;
   parameter int AXI_AW    = 34;                  // 16 GB  (kernel-internal {PC[4:0], off[28:0]})
   parameter int M_AXI_AW  = 64;                  // kernel m_axi address width (Vitis)
   parameter int AXI_IDW   = 6;
-  parameter int N_HBM     = 32;                  // pseudo-channels / AXI ports used
+  parameter int N_HBM     = 16;                  // pseudo-channels / AXI ports used (== ARR_R)
   parameter int BEAT_W    = AXI_DW;              // narrow client port
-  parameter int WSTREAM_W = N_HBM * AXI_DW;      // wide weight/KV port = 8192 b
+  parameter int WSTREAM_W = N_HBM * AXI_DW;      // wide weight/KV port = 4096 b
 
   // ---------------------------------------------------------------------------
   // CONTRACT: unified address space. Every client request carries addr_t;
@@ -125,9 +128,9 @@ package llm_pkg;
 
   // ---------------------------------------------------------------------------
   // CONTRACT: WEIGHT LAYOUT (produced offline by the packer script, owner T4).
-  //   W is K x N (y = x W). Tiled into 32x32 int8 tiles. Order: n_tile outer, k_tile inner.
-  //   One wide beat (8192 b) = one full tile.
-  //   Within a tile, row r (32 int8 along N) lives in HBM PC r. => PC r holds all rows k = r mod 32.
+  //   W is K x N (y = x W). Tiled into ARR_R x ARR_C (16x32) int8 tiles. Order: n_tile outer,
+  //   k_tile inner. One wide beat (N_HBM x 256 b = 4096 b) = one full tile.
+  //   Within a tile, row r (32 int8 along N) lives in HBM PC r. => PC r holds all rows k = r mod 16.
   //   Each port reads ONLY its own PC (no HBM crossbar traffic on the weight stream).
   //   Per-output-channel scales: separate array, ARR_C scales per n_tile, contiguous.
   //   Fused QKV: Wqkv = [Wq | Wk | Wv] along N (N = 2048+512+512).
@@ -225,27 +228,29 @@ package llm_pkg;
 
   // ---------------------------------------------------------------------------
   // CONTRACT: KV CACHE ADDRESSING (T4 implements, T2 uses for GEMM b_base).
-  //   Same per-PC offset in all 32 PCs. Per (layer, kvh): K^T block 4 KB/PC, then V block 4 KB/PC.
-  //   K^T = [HEAD_DIM x MAX_SEQ] tiles: k_tiles=2,  n_tiles=MAX_SEQ/32 -> 128 beats/PC
-  //   V   = [MAX_SEQ x HEAD_DIM] tiles: k_tiles=MAX_SEQ/32, n_tiles=2 -> 128 beats/PC
+  //   Same per-PC offset in all N_HBM PCs. Per (layer, kvh): K^T block, then V block, each
+  //   KV_BLK_BYTES per PC (8 KB for MAX_SEQ=2048 with 16x32 tiles).
+  //   K^T = [HEAD_DIM x MAX_SEQ] tiles: k_tiles=HEAD_DIM/ARR_R (4), n_tiles=MAX_SEQ/ARR_C
+  //   V   = [MAX_SEQ x HEAD_DIM] tiles: k_tiles=MAX_SEQ/ARR_R, n_tiles=HEAD_DIM/ARR_C (2)
   //   T2 GEMM: b_base.off = kv_pc_off(layer, kvh, is_v)   (streamer ignores off[33:29])
   //   Streamer requests are 2D (row = one n_tile's k_tiles), so partial reads work:
-  //     K^T at pos p: row_beats = 2*ceil((p+1)/32), n_rows = 1
-  //     V   at pos p: row_beats = ceil((p+1)/32),   n_rows = 2, row_stride = (MAX_SEQ/32)*32 B
+  //     V row_stride = (MAX_SEQ/ARR_R)*32 B per PC.
   //   Weights: row_beats = k_tiles, n_rows = n_tiles, row_stride = k_tiles*32 B.
   // ---------------------------------------------------------------------------
   parameter logic [28:0] KV_PC_BASE = 29'h1000_0000;     // 256 MB into each PC (weights below)
-  parameter int          KV_BLK_BYTES = 4096;
+  localparam int         KV_BLK_NEED  = (HEAD_DIM/ARR_R) * (MAX_SEQ/ARR_C) * (AXI_DW/8);
+  parameter int          KV_BLK_BYTES = (KV_BLK_NEED > 4096) ? KV_BLK_NEED : 4096;
+  localparam int         KV_BLK_SHIFT = $clog2(KV_BLK_BYTES);
 
   function automatic logic [28:0] kv_pc_off(input logic [7:0] layer, input logic [3:0] kvh,
                                             input logic is_v);
     logic [28:0] idx;
     idx = 29'(((32'(layer) * N_KV_HEADS + 32'(kvh)) * 2) + 32'(is_v));
-    return KV_PC_BASE + (idx << 12);
+    return KV_PC_BASE + (idx << KV_BLK_SHIFT);
   endfunction
 
   // kv_wr request tag: T2 puts this in kv_wr.req.base.off[28:0], rgn = RGN_HBM,
-  // row_beats = HEAD_DIM/32 (= 2), n_rows = 1. Data = one head's k (or v) vector, int8.
+  // row_beats = HEAD_DIM/32 (= 2 beats of 32 B), n_rows = 1. Data = one head's k (or v) vector, int8.
   typedef struct packed {
     logic [7:0]  layer;
     logic [3:0]  kvh;

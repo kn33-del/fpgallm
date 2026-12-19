@@ -106,9 +106,9 @@ module llm_top import llm_pkg::*; (
   // Memory client ports (all served by T4 mem_subsys)
   // ===========================================================================
   mem_rd_if                  ifetch_rd ();   // ctrl: instruction fetch (HBM)
-  mem_rd_if                  mm_a_rd   ();   // T1: activations, 1 beat = 32 int8 = one K-slice
+  mem_rd_if                  mm_a_rd   ();   // T1: activations, 1 beat = 32 int8 = two 16-deep K-slices
   mem_rd_if                  mm_s_rd   ();   // T1: per-channel scales
-  mem_rd_if #(.W(WSTREAM_W)) mm_b_rd   ();   // T1: weights/KV, 1 beat = one 32x32 tile
+  mem_rd_if #(.W(WSTREAM_W)) mm_b_rd   ();   // T1: weights/KV, 1 beat = one 16x32 tile (4096 b)
   mem_wr_if                  mm_c_wr   ();   // T1: results
   mem_rd_if                  attn_rd   ();   // T2: rope/softmax operands
   mem_wr_if                  attn_wr   ();   // T2: rope/softmax results

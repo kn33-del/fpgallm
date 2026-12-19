@@ -5,7 +5,7 @@
   python3 host/run_llm.py --xclbin llm_kernel.xclbin --model ~/TinyLlama-1.1B-Chat-v1.0 "What is an FPGA?"
 
 Flow: quantize checkpoint (same code as the CPU demo / simulations) -> pack HBM image per the
-llm_pkg contracts -> one 32-bank buffer per m{p}_axi -> per token: set token_pos/token_in,
+llm_pkg contracts -> one bank buffer per m{p}_axi (N_HBM = 16) -> per token: set token_pos/token_in,
 start, wait, read result_token (0x20) -> detokenize and print. --check also runs the
 bit-exact CPU model and stops at the first token that differs.
 """

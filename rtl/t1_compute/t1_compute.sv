@@ -427,10 +427,16 @@ module mm_ctrl import llm_pkg::*; #(
   localparam int TILE_BYTES = R*C*DATA_W/8;
   localparam int SCALE_BEATS = (C*SCALE_W + BEAT_W-1)/BEAT_W;
   localparam int SCW = (SCALE_BEATS > 1) ? $clog2(SCALE_BEATS) : 1;
+  // One A beat (BEAT_W) carries SPB K-slices of R int8 (hbm16: 32 int8 = 2 slices of 16).
+  // A rows stay packed in whole beats: row stride = ceil(K/32) * 32 B, independent of R.
+  localparam int SPB = BEAT_W / (R*DATA_W);
+  localparam int SPBW = (SPB > 1) ? $clog2(SPB) : 1;
   typedef enum logic [2:0] {IDLE, N_SETUP, A_REQ, RUN, WAIT_OUTPUT} state_e;
   state_e state;
   mm_cmd_t q;
-  logic [15:0] k_tiles, n_tiles, kt, nt, mr;
+  logic [15:0] k_tiles, n_tiles, kt, nt, mr, a_beats;
+  logic [SPBW-1:0] a_sub;          // which K-slice of the A beat this kt uses
+  logic a_consume;                 // the current A beat is finished after this issue
   logic [31:0] a_stride, c_stride, c_tile_bytes, c_tile_beats;
   logic b_requested, b_active, a_active, s_requested, c_requested, s_loaded;
   logic write_done_seen;
@@ -455,7 +461,10 @@ module mm_ctrl import llm_pkg::*; #(
   assign scales = scale_buffer[C*SCALE_W-1:0];
   assign scales_valid = s_loaded;
   assign b_pop = issue && (mr == q.m-16'd1);
-  assign a_rd.ready = (state == RUN) && a_active && (!a_full || issue);
+  assign a_sub = (SPB > 1) ? SPBW'(kt % 16'(SPB)) : '0;
+  // Decode reads each A beat once and uses all of its slices; prefill re-reads the beat per kt.
+  assign a_consume = issue && (q.m != 16'd1 || int'(a_sub) == SPB-1 || kt == k_tiles-16'd1);
+  assign a_rd.ready = (state == RUN) && a_active && (!a_full || a_consume);
   assign b_rd.ready = (state != IDLE) && b_active && (!b_full || b_pop);
   assign s_rd.ready = (state == N_SETUP) && s_requested && !s_loaded;
   assign a_take = a_rd.valid && a_rd.ready;
@@ -467,7 +476,7 @@ module mm_ctrl import llm_pkg::*; #(
     arr_a = '0;
     arr_w = '0;
     for (int r = 0; r < R; r++) begin
-      if (int'(kt)*R+r < int'(q.k)) arr_a[r] = a_buffer[r*DATA_W +: DATA_W];
+      if (int'(kt)*R+r < int'(q.k)) arr_a[r] = a_buffer[(int'(a_sub)*R+r)*DATA_W +: DATA_W];
       for (int c = 0; c < C; c++) begin
         if (int'(kt)*R+r < int'(q.k) && int'(nt)*C+c < int'(q.n))
           arr_w[r][c] = b_buffer[(r*C+c)*DATA_W +: DATA_W];
@@ -483,13 +492,13 @@ module mm_ctrl import llm_pkg::*; #(
     endcase
     c_tile_bytes = c_tile_beats * BEAT_BYTES;
     c_stride = 32'(n_tiles) * c_tile_bytes;
-    a_stride = 32'(k_tiles) * BEAT_BYTES;
+    a_stride = 32'(a_beats) * BEAT_BYTES;
     b_rd.req = '0;
     b_rd.req.base = q.b_base;
     b_rd.req.row_beats = k_tiles;
     b_rd.req.n_rows = n_tiles;
     // llm_pkg contract: B addresses/strides are PER-PC bytes (one tile = 32 B in each of the
-    // 32 PCs), so a packed n_tile row is k_tiles * 32 B.
+    // N_HBM PCs), so a packed n_tile row is k_tiles * 32 B.
     b_rd.req.row_stride = (q.b_row_stride == 0)
                         ? 32'(k_tiles) * (TILE_BYTES / N_HBM) : q.b_row_stride;
     b_rd.req_valid = (state != IDLE) && !b_requested;
@@ -502,10 +511,10 @@ module mm_ctrl import llm_pkg::*; #(
     a_rd.req = '0;
     a_rd.req.base = q.a_base;
     if (q.m == 16'd1) begin
-      a_rd.req.row_beats = k_tiles;
+      a_rd.req.row_beats = a_beats;
       a_rd.req.n_rows = 16'd1;
     end else begin
-      a_rd.req.base.off = q.a_base.off + AXI_AW'(int'(kt)*BEAT_BYTES);
+      a_rd.req.base.off = q.a_base.off + AXI_AW'((int'(kt)/SPB)*BEAT_BYTES);
       a_rd.req.row_beats = 16'd1;
       a_rd.req.n_rows = q.m;
       a_rd.req.row_stride = a_stride;
@@ -525,6 +534,7 @@ module mm_ctrl import llm_pkg::*; #(
       q <= '0;
       k_tiles <= '0;
       n_tiles <= '0;
+      a_beats <= '0;
       kt <= '0;
       nt <= '0;
       mr <= '0;
@@ -556,7 +566,7 @@ module mm_ctrl import llm_pkg::*; #(
       if (s_rd.req_valid && s_rd.req_ready) s_requested <= 1'b1;
       if (c_req_valid && c_req_ready) c_requested <= 1'b1;
       if (c_wr_done && c_requested) write_done_seen <= 1'b1;
-      if (issue) a_full <= 1'b0;
+      if (a_consume) a_full <= 1'b0;
       if (b_pop) b_full <= 1'b0;
       if (a_take) begin
         a_buffer <= a_rd.data;
@@ -581,6 +591,7 @@ module mm_ctrl import llm_pkg::*; #(
         IDLE: if (cmd.cmd_valid) begin
           q <= cmd.cmd;
           k_tiles <= 16'((32'(cmd.cmd.k)+R-1)/R);
+          a_beats <= 16'((32'(cmd.cmd.k)+BEAT_BYTES-1)/BEAT_BYTES);
           n_tiles <= 16'((32'(cmd.cmd.n)+C-1)/C);
           kt <= '0;
           nt <= '0;
@@ -637,7 +648,7 @@ module mm_ctrl import llm_pkg::*; #(
   end
 `ifndef SYNTHESIS
   initial begin
-    assert (R > 0 && C > 0 && R*DATA_W <= BEAT_W && DATA_W % 8 == 0)
+    assert (R > 0 && C > 0 && R*DATA_W <= BEAT_W && BEAT_W % (R*DATA_W) == 0 && DATA_W % 8 == 0)
       else $fatal(1, "Unsupported array/read beat geometry");
     assert ($bits(b_rd.data) == R*C*DATA_W) else $fatal(1, "B port must carry one full tile");
     assert (M_MAX > 0 && M_MAX <= 65535) else $fatal(1, "Invalid M_MAX");

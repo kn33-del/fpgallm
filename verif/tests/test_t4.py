@@ -121,8 +121,8 @@ class T4NarrowHbm(T4Base):
 
     async def body(self):
         rng, hbm = self.env.rng, self.env.hbm
-        cases = [(3, 0x100, 8, 1, 0), (17, 0xF80, 10, 1, 0),        # crosses 4 KB
-                 (31, 0x20000, 100, 1, 0), (0, 0x3000, 2, 5, 0x400)]  # 100 beats > NB; 2D
+        cases = [(3, 0x100, 8, 1, 0), (11, 0xF80, 10, 1, 0),        # crosses 4 KB
+                 (15, 0x20000, 100, 1, 0), (0, 0x3000, 2, 5, 0x400)]  # 100 beats > NB; 2D
         for pc, off, rb, nr, st in cases:
             addr = (pc << 29) | off
             b = rand_beats(rng, rb * nr)
@@ -140,12 +140,12 @@ class T4NarrowHbm(T4Base):
 def put_tiles(mem, pc_off, tiles):
     """Contract weight layout: tile t row r -> PC r, per-PC offset pc_off + t*32."""
     for t, tile in enumerate(tiles):
-        for r in range(32):
+        for r in range(cfg.ARR_R):
             mem.write((r << 29) | (pc_off + t * 32), tile[r].tobytes())
 
 
 def beat_to_tile(beat):
-    return np.frombuffer(beat_to_bytes(beat, 1024), np.int8).reshape(32, 32)
+    return np.frombuffer(beat_to_bytes(beat, cfg.TILE_BYTES), np.int8).reshape(cfg.ARR_R, cfg.ARR_C)
 
 
 @pyuvm.test()
@@ -155,7 +155,7 @@ class T4WeightStream(T4Base):
     async def body(self):
         g = np.random.default_rng(1)
         kt, nt = 5, 3
-        tiles = [g.integers(-128, 128, (32, 32), dtype=np.int8) for _ in range(kt * nt)]
+        tiles = [g.integers(-128, 128, (cfg.ARR_R, cfg.ARR_C), dtype=np.int8) for _ in range(kt * nt)]
         base = 0x0040_0000
         put_tiles(self.env.hbm.mem, base, tiles)
         got = (await self.rd("mm_b", cfg.RGN_HBM, base, kt, nt, kt * 32))["beats"]
@@ -184,7 +184,7 @@ class T4WeightStreamBW(T4Base):
         span = r["last_cycle"] - r["req_cycle"]
         await self.env.domain.cycles(2)                     # last handshake commits at the next edge
         perf = cfg.PERF.unpack(rv(self.env.dut.perf))
-        gbps = n * 1024 / span * cfg.KERNEL_MHZ * 1e6 / 1e9
+        gbps = n * cfg.TILE_BYTES / span * cfg.KERNEL_MHZ * 1e6 / 1e9
         self.profile.add("weight_stream", tiles=n, cycles=span, first_beat_latency=r["first_cycle"] - r["req_cycle"],
                          tiles_per_cycle=round(n / span, 4), GBps_at_300MHz=round(gbps, 1),
                          pct_port_ceiling=round(100 * gbps / cfg.PORT_CEIL_GBPS, 1), **perf)
@@ -208,19 +208,22 @@ class T4KvCache(T4Base):
                 b = vec.tobytes()
                 await self.wr("kv", [bytes_to_beat(b[:32]), bytes_to_beat(b[32:])], cfg.RGN_HBM, tag, 2)
         pmax = max(positions)
-        ntp = cfg.ceil_div(pmax + 1, 32)
+        R, C = cfg.ARR_R, cfg.ARR_C
+        ktk = cfg.HEAD_DIM // R                        # k_tiles of K^T
+        ntp = cfg.ceil_div(pmax + 1, C)                # n_tiles of K^T in use
+        ktv = cfg.ceil_div(pmax + 1, R)                # k_tiles of V in use
         kb, vb = cfg.kv_pc_off(layer, kvh, 0), cfg.kv_pc_off(layer, kvh, 1)
-        kt_beats = (await self.rd("mm_b", cfg.RGN_HBM, kb, 2 * ntp, 1))["beats"]
-        v_beats = (await self.rd("mm_b", cfg.RGN_HBM, vb, ntp, 2, (cfg.MAX_SEQ // 32) * 32))["beats"]
+        kt_beats = (await self.rd("mm_b", cfg.RGN_HBM, kb, ktk * ntp, 1))["beats"]
+        v_beats = (await self.rd("mm_b", cfg.RGN_HBM, vb, ktv, cfg.HEAD_DIM // C, (cfg.MAX_SEQ // R) * 32))["beats"]
         for p in positions:
             for d in range(cfg.HEAD_DIM):
-                t = beat_to_tile(kt_beats[(p // 32) * 2 + d // 32])        # tile(k=d/32, n=p/32)
-                if t[d % 32][p % 32] != K[p][d]:
-                    self.errs.append(f"K^T pos={p} dim={d}: got {t[d % 32][p % 32]} want {K[p][d]}")
+                t = beat_to_tile(kt_beats[(p // C) * ktk + d // R])        # tile(k=d/R, n=p/C)
+                if t[d % R][p % C] != K[p][d]:
+                    self.errs.append(f"K^T pos={p} dim={d}: got {t[d % R][p % C]} want {K[p][d]}")
                     break
-                tv = beat_to_tile(v_beats[(d // 32) * ntp + p // 32])      # tile(k=p/32, n=d/32)
-                if tv[p % 32][d % 32] != Vv[p][d]:
-                    self.errs.append(f"V pos={p} dim={d}: got {tv[p % 32][d % 32]} want {Vv[p][d]}")
+                tv = beat_to_tile(v_beats[(d // C) * ktv + p // R])        # tile(k=p/R, n=d/C)
+                if tv[p % R][d % C] != Vv[p][d]:
+                    self.errs.append(f"V pos={p} dim={d}: got {tv[p % R][d % C]} want {Vv[p][d]}")
                     break
 
 
@@ -298,7 +301,7 @@ class T4Concurrent(T4Base):
     async def body(self):
         rng = self.env.rng
         g = np.random.default_rng(3)
-        tiles = [g.integers(-128, 128, (32, 32), dtype=np.int8) for _ in range(40)]
+        tiles = [g.integers(-128, 128, (cfg.ARR_R, cfg.ARR_C), dtype=np.int8) for _ in range(40)]
         put_tiles(self.env.hbm.mem, 0x0080_0000, tiles)
         pre = {}
         for i, (rgn, off) in enumerate(((cfg.RGN_HBM, (9 << 29) | 0x1000), (cfg.RGN_ACT, 0x8000),

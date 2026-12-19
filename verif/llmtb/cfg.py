@@ -19,15 +19,15 @@ else:
     D_FF, N_LAYERS, VOCAB, MAX_SEQ = 8192, 16, 128256, 2048
 
 DATA_W, ACC_W, VEC_W, SCALE_W = 8, 32, 16, 32
-ARR_R = ARR_C = 32
-KERNEL_MHZ, PORT_CEIL_GBPS, PLAN_HBM_GBPS = 300, 307, 280
-AXI_DW, AXI_AW, AXI_IDW, N_HBM = 256, 34, 6, 32
+ARR_R, ARR_C = 16, 32                 # hbm16: 16x32 array, ARR_R == N_HBM
+KERNEL_MHZ, PORT_CEIL_GBPS, PLAN_HBM_GBPS = 300, 154, 140
+AXI_DW, AXI_AW, AXI_IDW, N_HBM = 256, 34, 6, 16
 T1_SHIFT = 28 if MODEL == "tinyllama" else 16   # mirrors llm_pkg::T1_REQUANT_SHIFT
 M_AXI_AW = 64                         # kernel m_axi address width (base[pc] + off[28:0])
 BEAT_W = AXI_DW
 WSTREAM_W = N_HBM * AXI_DW
 BEAT_BYTES = BEAT_W // 8                 # 32
-TILE_BYTES = ARR_R * ARR_C               # 1024
+TILE_BYTES = ARR_R * ARR_C               # 512
 SCALE_BEATS = (ARR_C * SCALE_W + BEAT_W - 1) // BEAT_W   # 4
 SCALE_TILE_BYTES = SCALE_BEATS * BEAT_BYTES              # 128
 
@@ -38,7 +38,9 @@ V_RMSNORM, V_RESADD, V_SILU_MUL, V_ARGMAX = 0, 1, 2, 3
  OP_MLP_BLOCK, OP_GEMM, OP_ARGMAX) = range(9)
 
 KV_PC_BASE = 0x1000_0000
-KV_BLK_BYTES = 4096
+KV_BLK_BYTES = max(4096, (HEAD_DIM // ARR_R) * (MAX_SEQ // ARR_C) * BEAT_BYTES)
+KV_BLK_SHIFT = KV_BLK_BYTES.bit_length() - 1
+assert KV_BLK_BYTES == 1 << KV_BLK_SHIFT
 
 
 PC_MASK = (1 << 29) - 1
@@ -51,7 +53,7 @@ def ceil_div(a, b):
 
 def kv_pc_off(layer, kvh, is_v):
     idx = ((layer * N_KV_HEADS + kvh) * 2) + is_v
-    return (KV_PC_BASE + (idx << 12)) & ((1 << 29) - 1)
+    return (KV_PC_BASE + (idx << KV_BLK_SHIFT)) & ((1 << 29) - 1)
 
 
 class Struct:
@@ -124,7 +126,7 @@ QKV_ELEMENTS = (N_HEADS + 2 * N_KV_HEADS) * HEAD_DIM
 QKV_VEC_BYTES = QKV_ELEMENTS * 2
 QKV_BYTES = QKV_ELEMENTS
 SCORE_BYTES = ceil_div(MAX_SEQ, ARR_C) * ARR_C * 2
-PROB_BYTES = ceil_div(MAX_SEQ, ARR_R) * BEAT_BYTES
+PROB_BYTES = ceil_div(MAX_SEQ, BEAT_BYTES) * BEAT_BYTES
 COEFF_BYTES = HEAD_DIM * 2
 WO_OFFSET = ceil_div(D_MODEL, ARR_R) * ceil_div(QKV_ELEMENTS, ARR_C) * TILE_PC_BYTES   # per-PC
 WO_SCALE_OFFSET = ceil_div(QKV_ELEMENTS, ARR_C) * SCALE_TILE_BYTES
@@ -133,8 +135,8 @@ K_SCALE_BYTES = ceil_div(MAX_SEQ, ARR_C) * SCALE_TILE_BYTES
 V_SCALE_BYTES = ceil_div(HEAD_DIM, ARR_C) * SCALE_TILE_BYTES
 KV_SCALE_BYTES = K_SCALE_BYTES + V_SCALE_BYTES
 T2_SCRATCH_BASE = 0
-T2_KV_SCALE_BASE = 0x084000000
-T2_ROPE_BASE = 0x085000000
+T2_KV_SCALE_BASE = 0x08C000000
+T2_ROPE_BASE = 0x08D000000
 T2_QKV_VEC = T2_SCRATCH_BASE
 T2_QKV_I8 = T2_QKV_VEC + QKV_VEC_BYTES
 T2_SCORES = T2_QKV_I8 + QKV_BYTES

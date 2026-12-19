@@ -50,11 +50,16 @@ class T2Env(BaseEnv):
         base = kv_logical(t["layer"], t["kvh"], t["is_v"])
         pos, hbm = t["pos"], self.mem[cfg.RGN_HBM]
         for d_ in range(HD):
-            if t["is_v"]:   # V[pos][d]: tile (k=pos/32, n=d/32), row pos%32, col d%32
-                tile, r, c = (d_ // 32) * (cfg.MAX_SEQ // 32) + pos // 32, pos % 32, d_ % 32
-            else:           # K^T[d][pos]: tile (k=d/32, n=pos/32), row d%32, col pos%32
-                tile, r, c = (pos // 32) * (HD // 32) + d_ // 32, d_ % 32, pos % 32
-            hbm.write(base + tile * 1024 + r * 32 + c, vec[d_:d_ + 1].tobytes())
+            tile, r, c = kv_tile_pos(t["is_v"], pos, d_)
+            hbm.write(base + tile * cfg.TILE_BYTES + r * 32 + c, vec[d_:d_ + 1].tobytes())
+
+
+def kv_tile_pos(is_v, pos, d):
+    """(tile index, row, col) of one KV element in the llm_pkg tile layout (R x C tiles)."""
+    R, C = cfg.ARR_R, cfg.ARR_C
+    if is_v:    # V[pos][d]: tile (k=pos/R, n=d/C), row pos%R, col d%C
+        return (d // C) * (cfg.MAX_SEQ // R) + pos // R, pos % R, d % C
+    return (pos // C) * (HD // R) + d // R, d % R, pos % C   # K^T[d][pos]: tile (k=d/R, n=pos/C)
 
 
 def kv_logical(layer, kvh, is_v):
@@ -171,12 +176,10 @@ class T2Attn(BaseTest):
             for kvh in range(KVH):
                 for is_v, want in ((0, exp["kn"][kvh]), (1, exp["vn"][kvh])):
                     base = kv_logical(layer, kvh, is_v)
-                    if is_v:
-                        got = [env.mem[cfg.RGN_HBM].read_np(base + ((d // 32) * (cfg.MAX_SEQ // 32) + pos // 32) * 1024
-                                                            + (pos % 32) * 32 + d % 32, 1, np.int8)[0] for d in range(HD)]
-                    else:
-                        got = [env.mem[cfg.RGN_HBM].read_np(base + ((pos // 32) * (HD // 32) + d // 32) * 1024
-                                                            + (d % 32) * 32 + pos % 32, 1, np.int8)[0] for d in range(HD)]
+                    got = []
+                    for d in range(HD):
+                        tile, r, c = kv_tile_pos(is_v, pos, d)
+                        got.append(env.mem[cfg.RGN_HBM].read_np(base + tile * cfg.TILE_BYTES + r * 32 + c, 1, np.int8)[0])
                     cmp(f"kv_append kvh={kvh} {'V' if is_v else 'K'}", np.array(got, np.int64), want, errs)
             return errs
         return check
@@ -237,7 +240,7 @@ class T2ContractKvWrite(T2Attn):
 @pyuvm.test()
 class T2ContractKvRead(T2Attn):
     """llm_pkg KV CONTRACT: score/value GEMM b_base.off[28:0] = kv_pc_off(layer,kvh,is_v),
-    V row_stride = (MAX_SEQ/32)*32 per-PC bytes (T4 weight_streamer addressing)."""
+    V row_stride = (MAX_SEQ/ARR_R)*32 per-PC bytes (T4 weight_streamer addressing)."""
     pos_list = [3]
 
     def extra_checks(self):
@@ -252,6 +255,6 @@ class T2ContractKvRead(T2Attn):
                         f"contract kv_pc_off={want_k:#x}")
         if voff & ((1 << 29) - 1) != want_v:
             errs.append(f"value b_base.off={voff:#x}; contract kv_pc_off={want_v:#x}")
-        if vc["b_row_stride"] != (cfg.MAX_SEQ // 32) * 32:
-            errs.append(f"value b_row_stride={vc['b_row_stride']}, contract per-PC stride {(cfg.MAX_SEQ // 32) * 32}")
+        if vc["b_row_stride"] != (cfg.MAX_SEQ // cfg.ARR_R) * 32:
+            errs.append(f"value b_row_stride={vc['b_row_stride']}, contract per-PC stride {(cfg.MAX_SEQ // cfg.ARR_R) * 32}")
         return errs

@@ -21,22 +21,6 @@
     <port name="m13_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
     <port name="m14_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
     <port name="m15_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m16_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m17_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m18_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m19_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m20_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m21_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m22_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m23_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m24_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m25_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m26_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m27_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m28_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m29_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m30_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
-    <port name="m31_axi" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256" portType="addressable" base="0x0"/>
     </ports>
     <args>
     <arg name="instr_base" addressQualifier="0" id="0" port="s_axi_control" size="0x8" offset="0x010" type="ulong" hostOffset="0x0" hostSize="0x8"/>
@@ -60,22 +44,6 @@
     <arg name="hbm13" addressQualifier="1" id="18" port="m13_axi" size="0x8" offset="0x168" type="void*" hostOffset="0x0" hostSize="0x8"/>
     <arg name="hbm14" addressQualifier="1" id="19" port="m14_axi" size="0x8" offset="0x170" type="void*" hostOffset="0x0" hostSize="0x8"/>
     <arg name="hbm15" addressQualifier="1" id="20" port="m15_axi" size="0x8" offset="0x178" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm16" addressQualifier="1" id="21" port="m16_axi" size="0x8" offset="0x180" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm17" addressQualifier="1" id="22" port="m17_axi" size="0x8" offset="0x188" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm18" addressQualifier="1" id="23" port="m18_axi" size="0x8" offset="0x190" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm19" addressQualifier="1" id="24" port="m19_axi" size="0x8" offset="0x198" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm20" addressQualifier="1" id="25" port="m20_axi" size="0x8" offset="0x1a0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm21" addressQualifier="1" id="26" port="m21_axi" size="0x8" offset="0x1a8" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm22" addressQualifier="1" id="27" port="m22_axi" size="0x8" offset="0x1b0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm23" addressQualifier="1" id="28" port="m23_axi" size="0x8" offset="0x1b8" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm24" addressQualifier="1" id="29" port="m24_axi" size="0x8" offset="0x1c0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm25" addressQualifier="1" id="30" port="m25_axi" size="0x8" offset="0x1c8" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm26" addressQualifier="1" id="31" port="m26_axi" size="0x8" offset="0x1d0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm27" addressQualifier="1" id="32" port="m27_axi" size="0x8" offset="0x1d8" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm28" addressQualifier="1" id="33" port="m28_axi" size="0x8" offset="0x1e0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm29" addressQualifier="1" id="34" port="m29_axi" size="0x8" offset="0x1e8" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm30" addressQualifier="1" id="35" port="m30_axi" size="0x8" offset="0x1f0" type="void*" hostOffset="0x0" hostSize="0x8"/>
-    <arg name="hbm31" addressQualifier="1" id="36" port="m31_axi" size="0x8" offset="0x1f8" type="void*" hostOffset="0x0" hostSize="0x8"/>
     </args>
   </kernel>
 </root>

@@ -50,26 +50,28 @@ class T1Base(BaseTest):
     def make_case(self, i, m, k, n, fmt, b_stride_pad=0, tag=None):
         env, rng = self.env, self.env.rng
         npr = np.random.default_rng(rng.randrange(1 << 30))
-        kt, nt = cfg.ceil_div(k, 32), cfg.ceil_div(n, 32)
+        R, C = cfg.ARR_R, cfg.ARR_C
+        kt, nt = cfg.ceil_div(k, R), cfg.ceil_div(n, C)
+        ab = cfg.ceil_div(k, cfg.BEAT_BYTES) * cfg.BEAT_BYTES    # A rows packed in whole 32-B beats
         A = npr.integers(-128, 128, (m, k), dtype=np.int64)
         W = npr.integers(-128, 128, (k, n), dtype=np.int64)
         S = npr.integers(-(1 << 14), 1 << 14, n, dtype=np.int64) * (1 if fmt == cfg.OUT_VEC else 1)
         if fmt == cfg.OUT_I8:
             S = npr.integers(-64, 64, n, dtype=np.int64)
         a_off, b_off, s_off, c_off = i * 0x40000, i * 0x400000, 0x8000000 + i * 0x10000, i * 0x40000
-        # A rows padded to whole K tiles; fill padding with garbage (RTL must mask it)
-        Ap = npr.integers(-128, 128, (m, kt * 32), dtype=np.int64)
+        # A rows padded to whole beats; fill padding with garbage (RTL must mask it)
+        Ap = npr.integers(-128, 128, (m, ab), dtype=np.int64)
         Ap[:, :k] = A
         env.mem[cfg.RGN_ACT].write_np(a_off, Ap.reshape(-1), np.int8)
         # B tiles; padding garbage too
-        Wp = npr.integers(-128, 128, (kt * 32, nt * 32), dtype=np.int64)
+        Wp = npr.integers(-128, 128, (kt * R, nt * C), dtype=np.int64)
         Wp[:k, :n] = W
         stride = kt * cfg.TILE_BYTES + b_stride_pad
         for j in range(nt):
             for t in range(kt):
-                env.mem[cfg.RGN_HBM].write_np(b_off + j * stride + t * 1024,
-                                              Wp[t * 32:(t + 1) * 32, j * 32:(j + 1) * 32].reshape(-1), np.int8)
-        Sp = npr.integers(-1000, 1000, nt * 32, dtype=np.int64)
+                env.mem[cfg.RGN_HBM].write_np(b_off + j * stride + t * cfg.TILE_BYTES,
+                                              Wp[t * R:(t + 1) * R, j * C:(j + 1) * C].reshape(-1), np.int8)
+        Sp = npr.integers(-1000, 1000, nt * C, dtype=np.int64)
         Sp[:n] = S
         env.mem[cfg.RGN_HBM].write_np(s_off, Sp, np.int32)
         f = dict(a_base=cfg.addr(cfg.RGN_ACT, a_off), b_base=cfg.addr(cfg.RGN_HBM, b_off // cfg.N_HBM),

@@ -38,5 +38,5 @@ the next rising edge will see them.
 - **top** `llm_top` with `LLM_TINY` dims: host-driven autoregressive decode. Checks the token, final residual, logits, and HBM KV cache against the golden model every token, and profiles cycles per token and weight GB/s.
 
 Wide (B-operand) addresses are per-PC bytes per the `llm_pkg` contract. The unit
-benches store a tile contiguously at logical byte = per-PC byte * 32. The top bench
-uses the real 32-PC layout.
+benches store a tile contiguously at logical byte = per-PC byte * N_HBM. The top bench
+uses the real N_HBM-PC (16) layout. Tiles are ARR_R x ARR_C = 16 x 32.

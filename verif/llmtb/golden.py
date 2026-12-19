@@ -72,18 +72,21 @@ def mm_load_operands(mem, c):
     m, k, n = c["m"], c["k"], c["n"]
     kt, nt, _ = mm_tile_geometry(c)
     arg, aoff = cfg.addr_split(c["a_base"])
-    A = np.zeros((m, kt * 32), dtype=np.int64)
+    R, C = cfg.ARR_R, cfg.ARR_C
+    ab = cfg.ceil_div(k, cfg.BEAT_BYTES) * cfg.BEAT_BYTES   # A rows are packed in whole 32-B beats
+    A = np.zeros((m, max(ab, kt * R)), dtype=np.int64)
     for r in range(m):
-        A[r] = mem[arg].read_np(aoff + r * kt * 32, kt * 32, np.int8)
+        A[r, :ab] = mem[arg].read_np(aoff + r * ab, ab, np.int8)
+    A = A[:, :kt * R]
     # B addresses are per-PC bytes (llm_pkg contract). In the unit benches' logical memory a
     # tile is stored contiguously, so logical byte = per-PC byte * N_HBM.
     brg, boff = cfg.addr_split(c["b_base"])
     boff = (boff & cfg.PC_MASK) * cfg.N_HBM
     stride = (c["b_row_stride"] * cfg.N_HBM) or kt * cfg.TILE_BYTES
-    B = np.zeros((kt * 32, nt * 32), dtype=np.int8)
+    B = np.zeros((kt * R, nt * C), dtype=np.int8)
     for j in range(nt):                       # one strip read per N tile: kt tiles are contiguous
-        strip = mem[brg].read_np(boff + j * stride, kt * 1024, np.int8).reshape(kt, 32, 32)
-        B[:, j * 32:(j + 1) * 32] = strip.reshape(kt * 32, 32)
+        strip = mem[brg].read_np(boff + j * stride, kt * cfg.TILE_BYTES, np.int8).reshape(kt, R, C)
+        B[:, j * C:(j + 1) * C] = strip.reshape(kt * R, C)
     A[:, k:] = 0
     B[k:, :] = 0
     B[:, n:] = 0
@@ -113,15 +116,16 @@ def mm_execute(mem, c, shift=16, write=True):
 
 
 def pack_b_tiles(W, k_pad=None, n_pad=None):
-    """Logical tile layout: tile (n_tile j, k_tile i) at (j*kt + i)*1024, row r = K index."""
+    """Logical tile layout: tile (n_tile j, k_tile i) at (j*kt + i)*TILE_BYTES, row r = K index."""
     K, N = W.shape
-    kt, nt = cfg.ceil_div(K, 32), cfg.ceil_div(N, 32)
-    Wp = np.zeros((kt * 32, nt * 32), dtype=np.int8)
+    R, C = cfg.ARR_R, cfg.ARR_C
+    kt, nt = cfg.ceil_div(K, R), cfg.ceil_div(N, C)
+    Wp = np.zeros((kt * R, nt * C), dtype=np.int8)
     Wp[:K, :N] = W
     out = bytearray()
     for j in range(nt):
         for i in range(kt):
-            out += Wp[i * 32:(i + 1) * 32, j * 32:(j + 1) * 32].astype(np.int8).tobytes()
+            out += Wp[i * R:(i + 1) * R, j * C:(j + 1) * C].astype(np.int8).tobytes()
     return bytes(out)
 
 

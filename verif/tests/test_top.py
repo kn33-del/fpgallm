@@ -1,7 +1,7 @@
 """Full pipeline: llm_top (LLM_TINY dims) driven like the Vitis host.
 
 Host flow per token: write instr_base/n_instr/token_pos/token_in over AXI-Lite, ap_start,
-wait for interrupt/ap_done, read result_token and perf counters. HBM is a 32-port AXI model.
+wait for interrupt/ap_done, read result_token and perf counters. HBM is an N_HBM-port AXI model.
 Scoreboard: result token vs bit-exact golden; final residual x and logits (peeked from the
 on-chip act_buf); KV cache contents in HBM (llm_pkg layout) after every token.
 """
@@ -106,8 +106,9 @@ class TopDecode(BaseTest):
                 kb, vb = cfg.kv_pc_off(l, kvh, 0), cfg.kv_pc_off(l, kvh, 1)
                 for p in range(pos + 1):
                     for d in range(cfg.HEAD_DIM):
-                        k_hw = np.frombuffer(hbm.read(((d % 32) << 29) | (kb + ((p // 32) * 2 + d // 32) * 32 + p % 32), 1), np.int8)[0]
-                        v_hw = np.frombuffer(hbm.read(((p % 32) << 29) | (vb + ((d // 32) * (cfg.MAX_SEQ // 32) + p // 32) * 32 + d % 32), 1), np.int8)[0]
+                        R, C = cfg.ARR_R, cfg.ARR_C
+                        k_hw = np.frombuffer(hbm.read(((d % R) << 29) | (kb + ((p // C) * (cfg.HEAD_DIM // R) + d // R) * 32 + p % C), 1), np.int8)[0]
+                        v_hw = np.frombuffer(hbm.read(((p % R) << 29) | (vb + ((d // C) * (cfg.MAX_SEQ // R) + p // R) * 32 + d % C), 1), np.int8)[0]
                         if k_hw != model.Kc[l, kvh, d, p] or v_hw != model.Vc[l, kvh, p, d]:
                             self.errs.append(f"KV cache l={l} kvh={kvh} pos={p} dim={d}: K {k_hw}/{model.Kc[l, kvh, d, p]} "
                                              f"V {v_hw}/{model.Vc[l, kvh, p, d]}")

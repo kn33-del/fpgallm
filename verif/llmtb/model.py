@@ -2,14 +2,14 @@
 builder, and a bit-exact golden decode step composed from llmtb.golden.
 
 HBM placement (flat 34-bit address = {PC[4:0], off[28:0]}):
-  wide (B operands, per-PC offsets, tile t row r -> PC r @ off + t*32), allocated in order from
+  wide (B operands, per-PC offsets, tile t row r -> PC r @ off + t*32; tiles are ARR_R x ARR_C = 16x32), allocated in order from
       0x0010_0000: per layer attn ([Wq|Wk|Wv] then Wo at +WO_OFFSET), mlp ([Wg|Wu] then Wd at
-      +WD_OFFSET); then the LM head. Must stay below 0x0400_0000 (T2 KV scales in PC4).
+      +WD_OFFSET); then the LM head. Must stay below 0x0800_0000 (128 MB; PC2 narrow data starts there).
       KV cache @ kv_pc_off(layer, kvh, is_v) = 0x1000_0000+ (written by T4 kv_cache_mgr)
   narrow (full addresses):
       PC 2 from 0x0800_0000: scales, gammas, program
       PC 3 at 0x1100_0000: embedding table (past the KV cache; 131 MB for TinyLlama)
-      T2 fixed params: KV scales @ 0x0_8400_0000, RoPE table @ 0x0_8500_0000
+      T2 fixed params: KV scales @ 0x0_8C00_0000, RoPE table @ 0x0_8D00_0000 (PC4 +192 MB, above the wide area)
 """
 import math
 
@@ -19,7 +19,7 @@ from . import cfg, golden
 
 ACT_X, ACT_H, ACT_A = 0x0000, 0x1000, 0x2000           # ACT: residual x (i16), normed h (i8), a/m (i16)
 SCR_LOGITS = 0x10000                                   # SCRATCH: logits (i16), above T2/T3 scratch
-T2_KV_SCALE_BASE, T2_ROPE_BASE = 0x0_8400_0000, 0x0_8500_0000
+T2_KV_SCALE_BASE, T2_ROPE_BASE = 0x0_8C00_0000, 0x0_8D00_0000
 H, KVH, HD, D, F = cfg.N_HEADS, cfg.N_KV_HEADS, cfg.HEAD_DIM, cfg.D_MODEL, cfg.D_FF
 Q = cfg.QKV_ELEMENTS
 
@@ -27,14 +27,15 @@ Q = cfg.QKV_ELEMENTS
 def put_wide(mem, pc_off, W):
     """Contract tile layout for B = W[K x N]: n_tile outer, k_tile inner; tile row r -> PC r."""
     K, N = W.shape
-    kt, nt = cfg.ceil_div(K, 32), cfg.ceil_div(N, 32)
-    Wp = np.zeros((kt * 32, nt * 32), np.int8)
+    R, C = cfg.ARR_R, cfg.ARR_C
+    kt, nt = cfg.ceil_div(K, R), cfg.ceil_div(N, C)
+    Wp = np.zeros((kt * R, nt * C), np.int8)
     Wp[:K, :N] = W
     # [k_tile i, row r, n_tile j, col c] -> PC r holds, in tile order (j outer, i inner), row r
-    per_pc = Wp.reshape(kt, 32, nt, 32).transpose(1, 2, 0, 3)
-    for r in range(32):
+    per_pc = Wp.reshape(kt, R, nt, C).transpose(1, 2, 0, 3)
+    for r in range(R):
         mem.write((r << 29) | pc_off, np.ascontiguousarray(per_pc[r]).tobytes())
-    return kt * nt * 32                                # per-PC bytes used
+    return kt * nt * cfg.TILE_PC_BYTES                 # per-PC bytes used
 
 
 class Alloc:
@@ -104,7 +105,7 @@ class TinyModel:
         self.addr = A = {}
 
         def wsize(K, N):
-            return cfg.ceil_div(K, 32) * cfg.ceil_div(N, 32) * 32
+            return cfg.ceil_div(K, cfg.ARR_R) * cfg.ceil_div(N, cfg.ARR_C) * cfg.TILE_PC_BYTES
 
         def narrow(name, data):
             a = al.take(len(data))
@@ -135,7 +136,7 @@ class TinyModel:
         hbm.write(A["emb"], self.emb.astype("<i2").tobytes())
         A["w_lm"] = wide.take(wsize(D, cfg.VOCAB))
         put_wide(hbm, A["w_lm"], self.Wlm)
-        assert wide.p <= 0x0400_0000, f"wide weights overflow into T2 KV-scale area ({wide.p:#x})"
+        assert wide.p <= 0x0800_0000, f"wide weights overflow into PC2 narrow area ({wide.p:#x})"
         narrow("s_lm", golden.pack_scales(self.s_lm))
         for p in positions:
             c, s = rope_table(p, self.theta)

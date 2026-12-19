@@ -187,8 +187,9 @@ class QuantLlama(TinyModel):
             for g in range(cfg.N_KV_HEADS):
                 kb, vb = cfg.kv_pc_off(l, g, 0), cfg.kv_pc_off(l, g, 1)
                 for d in range(cfg.HEAD_DIM):
-                    hbm.write(((d % 32) << 29) | (kb + (d // 32) * 32), np.int8(self.bos_k[l, g, d]).tobytes())
-                    hbm.write((0 << 29) | (vb + (d // 32) * (cfg.MAX_SEQ // 32) * 32 + d % 32),
+                    R = cfg.ARR_R           # K^T: dim d -> PC d%R, k_tile d//R; pos 0 = n_tile 0, byte 0
+                    hbm.write(((d % R) << 29) | (kb + (d // R) * 32), np.int8(self.bos_k[l, g, d]).tobytes())
+                    hbm.write((0 << 29) | (vb + (d // 32) * (cfg.MAX_SEQ // R) * 32 + d % 32),
                               np.int8(self.bos_v[l, g, d]).tobytes())
 
     def generate(self, ids, n_new, stop=None, on_token=None):

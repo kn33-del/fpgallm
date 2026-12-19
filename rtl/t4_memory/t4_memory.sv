@@ -1,7 +1,7 @@
 // =============================================================================
 // TEAM 4 -- Memory + interfaces.
-//   mem_subsys       : top of T4. Wires everything below to the client ports + 32 HBM AXI ports.
-//   weight_streamer  : wide 8192-b tile stream from all 32 PCs (the bandwidth-critical block)
+//   mem_subsys       : top of T4. Wires everything below to the client ports + N_HBM (16) HBM AXI ports.
+//   weight_streamer  : wide N_HBM*256-b tile stream from all N_HBM PCs (the bandwidth-critical block)
 //   hbm_port_mux     : per AXI port, shares AR/R between streamer and narrow engine (ID-tagged)
 //   narrow_hbm_engine: small HBM reads/writes (ifetch, scales, gammas, dma, kv) -> AXI bursts
 //   addr_router      : steers each narrow client to act_buf or HBM by addr_t.rgn
@@ -288,7 +288,7 @@ endmodule
 //   One mem_req_t from mm_ctrl = whole matrix (2D: row = one n_tile's k_tiles).
 //   Address in each PC p: {p, base.off[28:0] + row*row_stride + col*32}. base.off[33:29] ignored.
 //   Per PC: independent AR generator, credit-limited by its R FIFO, so R never backs up into HBM.
-//   Output: one 8192-b beat when ALL 32 FIFOs have data. PC r -> data[r*256 +: 256] = tile row r.
+//   Output: one N_HBM*256-b beat when ALL N_HBM FIFOs have data. PC r -> data[r*256 +: 256] = tile row r.
 // =============================================================================
 module weight_streamer import llm_pkg::*; #(
   parameter int BURST  = 64,     // beats per AR (2 KB). Must be <= 128 (4 KB) and <= 256.
@@ -1176,8 +1176,10 @@ endmodule
 // =============================================================================
 // kv_cache_mgr: one kv_wr request = one head's K or V vector (HEAD_DIM int8 = 2 beats) at pos.
 //   Tag in kv.req.base.off[28:0] (kv_tag_t). Address math per llm_pkg KV CONTRACT.
-//   V: 2 full-beat writes to PC (pos % 32).
-//   K: K^T column write -> HEAD_DIM single-byte writes (PC = dim % 32, byte = pos % 32).
+//   Tiles are ARR_R x ARR_C (16x32): tile row r lives in PC r, 32 B per PC per tile.
+//   V: 2 full-beat writes to PC (pos % ARR_R), k_tile = pos / ARR_R.
+//   K: K^T column write -> HEAD_DIM single-byte writes (PC = dim % ARR_R, k_tile = dim / ARR_R,
+//      n_tile = pos / ARR_C, byte = pos % ARR_C).
 //      Baseline cost: 64 small writes per head, 512 per layer. Pipelined (B not awaited per op).
 //      Later: buffer 32 positions on-chip and flush full beats.
 //   done pulses after every write's B response is back (data visible to the streamer).
@@ -1194,9 +1196,11 @@ module kv_cache_mgr import llm_pkg::*; (
   input  logic                op_r,
   input  logic                w_quiet
 );
-  localparam int VB   = HEAD_DIM / 32;      // beats per vector (2)
-  localparam int KT_K = HEAD_DIM / 32;      // k_tiles of K^T (2)
-  localparam int KT_V = MAX_SEQ / 32;       // k_tiles of V (64)
+  localparam int VB   = HEAD_DIM / 32;      // 32-B beats per vector (2)
+  localparam int KT_K = HEAD_DIM / ARR_R;   // k_tiles of K^T (4 with ARR_R=16)
+  localparam int KT_V = MAX_SEQ / ARR_R;    // k_tiles of V (128 with ARR_R=16)
+  localparam int RB   = $clog2(ARR_R);      // PC index bits within a tile
+  localparam int CB   = $clog2(ARR_C);      // byte-in-row bits (ARR_C int8 per 32-B row)
 
   typedef enum logic [1:0] {S_IDLE, S_DATA, S_OPS, S_DRAIN} st_e;
   st_e st;
@@ -1221,18 +1225,18 @@ module kv_cache_mgr import llm_pkg::*; (
     logic [7:0]  val;
     val = '0;
     if (tag.is_v) begin
-      // V tile row = position; n_tile = i (dims i*32 .. i*32+31)
-      pc       = tag.pos[4:0];
-      beat_idx = 29'(i) * 29'(KT_V) + 29'(tag.pos[15:5]);
+      // V tile row = position % ARR_R; k_tile = pos / ARR_R; n_tile = i (dims i*32 .. i*32+31)
+      pc       = 5'(tag.pos[RB-1:0]);
+      beat_idx = 29'(i) * 29'(KT_V) + 29'(tag.pos >> RB);
       op_data  = vbuf[i[$clog2(VB)-1:0]];
       op_strb  = '1;
     end else begin
-      // K^T tile row = dim i; n_tile = pos/32; column = pos%32
-      pc       = i[4:0];
-      beat_idx = 29'(tag.pos[15:5]) * 29'(KT_K) + 29'(i[7:5]);
+      // K^T tile row = dim i % ARR_R; k_tile = i / ARR_R; n_tile = pos / ARR_C; column = pos % ARR_C
+      pc       = 5'(i[RB-1:0]);
+      beat_idx = 29'(tag.pos >> CB) * 29'(KT_K) + 29'(i >> RB);
       val      = vbuf[i[7:5]][i[4:0]*8 +: 8];
       op_data  = {(AXI_DW/8){val}};
-      op_strb  = (AXI_DW/8)'(1) << tag.pos[4:0];
+      op_strb  = (AXI_DW/8)'(1) << tag.pos[CB-1:0];
     end
     op_addr = {pc, blk + (beat_idx << 5)};
   end
