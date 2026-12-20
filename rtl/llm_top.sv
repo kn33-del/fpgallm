@@ -117,6 +117,10 @@ module llm_top import llm_pkg::*; (
   mem_rd_if                  vec_rd    ();   // T3: vector unit operands (incl. gammas from HBM)
   mem_wr_if                  vec_wr    ();   // T3: vector unit results
 
+  // mem_subsys side of the SLR-crossing slices below (compute is in SLR1, u_mem in SLR0).
+  mem_rd_if ifetch_rd_m (), mm_a_rd_m (), mm_s_rd_m (), attn_rd_m (), vec_rd_m ();
+  mem_wr_if mm_c_wr_m (), attn_wr_m (), kv_wr_m (), vec_wr_m ();
+
   // ===========================================================================
   // Sequencer (integration-owned; assign an owner -- suggest T1 lead)
   // ===========================================================================
@@ -201,20 +205,33 @@ module llm_top import llm_pkg::*; (
     .s (mm_b_rd_m.client)    // faces mem_subsys
   );
 
+  // Register slices on every other client bus. Without them the 256-bit buses went from
+  // registers in SLR1 straight into mem_subsys's router logic in SLR0, and routing failed on
+  // the crossing (u_rope output_head -> attn_wr, Dec 19 build).
+  rd_slice u_ifetch_slice (.clk, .rst_n, .c (ifetch_rd.server), .s (ifetch_rd_m.client));
+  rd_slice u_a_slice      (.clk, .rst_n, .c (mm_a_rd.server),   .s (mm_a_rd_m.client));
+  rd_slice u_s_slice      (.clk, .rst_n, .c (mm_s_rd.server),   .s (mm_s_rd_m.client));
+  rd_slice u_attn_rd_slice(.clk, .rst_n, .c (attn_rd.server),   .s (attn_rd_m.client));
+  rd_slice u_vec_rd_slice (.clk, .rst_n, .c (vec_rd.server),    .s (vec_rd_m.client));
+  wr_slice u_c_slice      (.clk, .rst_n, .c (mm_c_wr.server),   .s (mm_c_wr_m.client));
+  wr_slice u_attn_wr_slice(.clk, .rst_n, .c (attn_wr.server),   .s (attn_wr_m.client));
+  wr_slice u_kv_slice     (.clk, .rst_n, .c (kv_wr.server),     .s (kv_wr_m.client));
+  wr_slice u_vec_wr_slice (.clk, .rst_n, .c (vec_wr.server),    .s (vec_wr_m.client));
+
   mem_subsys u_mem (
     .clk, .rst_n,
     .perf, .perf_clr, .hbm_base,
     .dma_cmd, .dma_cmd_valid, .dma_cmd_ready, .dma_done,
-    .ifetch_rd (ifetch_rd.server),
-    .mm_a_rd   (mm_a_rd.server),
-    .mm_s_rd   (mm_s_rd.server),
+    .ifetch_rd (ifetch_rd_m.server),
+    .mm_a_rd   (mm_a_rd_m.server),
+    .mm_s_rd   (mm_s_rd_m.server),
     .mm_b_rd   (mm_b_rd_m.server),
-    .mm_c_wr   (mm_c_wr.server),
-    .attn_rd   (attn_rd.server),
-    .attn_wr   (attn_wr.server),
-    .kv_wr     (kv_wr.server),
-    .vec_rd    (vec_rd.server),
-    .vec_wr    (vec_wr.server),
+    .mm_c_wr   (mm_c_wr_m.server),
+    .attn_rd   (attn_rd_m.server),
+    .attn_wr   (attn_wr_m.server),
+    .kv_wr     (kv_wr_m.server),
+    .vec_rd    (vec_rd_m.server),
+    .vec_wr    (vec_wr_m.server),
     .m_axi_araddr, .m_axi_arlen, .m_axi_arid, .m_axi_arvalid, .m_axi_arready,
     .m_axi_rdata,  .m_axi_rid,   .m_axi_rresp, .m_axi_rlast, .m_axi_rvalid, .m_axi_rready,
     .m_axi_awaddr, .m_axi_awlen, .m_axi_awid, .m_axi_awvalid, .m_axi_awready,
@@ -342,6 +359,55 @@ module rd_slice #(parameter int W = llm_pkg::BEAT_W) (
       v0 <= v1 || s_fire;
       v1 <= 1'b0;
     end else if (s_fire) begin
+      v1 <= 1'b1;
+    end
+  end
+endmodule
+
+// =============================================================================
+// wr_slice: the same 2-entry skid buffer for a mem_wr_if stream (client -> memory direction).
+//   data/valid/last toward the server and ready back to the client are registered. req and
+//   done pass straight through: the server sees the req first and the beats 1-2 cycles later,
+//   and done still comes only after the server has taken the last beat.
+// =============================================================================
+module wr_slice #(parameter int W = llm_pkg::BEAT_W) (
+  input logic clk, rst_n,
+  mem_wr_if.server c,      // the client (producer) connects here
+  mem_wr_if.client s       // the real server (memory) connects here
+);
+  logic         v0, v1, l0, l1;
+  logic [W-1:0] d0, d1;
+  logic         c_fire, out_free;
+
+  assign s.req       = c.req;
+  assign s.req_valid = c.req_valid;
+  assign c.req_ready = s.req_ready;
+  assign c.done      = s.done;
+
+  assign c.ready  = !v1;
+  assign c_fire   = c.valid && !v1;
+  assign out_free = !v0 || s.ready;
+
+  assign s.valid = v0;
+  assign s.data  = d0;
+  assign s.last  = l0;
+
+  always_ff @(posedge clk) begin
+    if (out_free) begin
+      if (v1) begin d0 <= d1; l0 <= l1; end
+      else if (c_fire) begin d0 <= c.data; l0 <= c.last; end
+    end else if (c_fire) begin
+      d1 <= c.data; l1 <= c.last;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      v0 <= 1'b0; v1 <= 1'b0;
+    end else if (out_free) begin
+      v0 <= v1 || c_fire;
+      v1 <= 1'b0;
+    end else if (c_fire) begin
       v1 <= 1'b1;
     end
   end
