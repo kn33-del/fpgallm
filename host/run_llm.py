@@ -87,23 +87,81 @@ def main():
     qm.write_bos_kv(img)
     print(f"[host] packed {sum(len(p) for p in img.pages)} MB of HBM pages, {qm.n_instr} instructions")
 
-    dev = pyxrt.device(int(a.device) if a.device.isdigit() else a.device)
-    uuid = dev.load_xclbin(pyxrt.xclbin(a.xclbin))
-    krn = pyxrt.kernel(dev, uuid, "llm_kernel", pyxrt.kernel.cu_access_mode.exclusive)
+    import os, ctypes, subprocess, tempfile, xml.etree.ElementTree as ET
+    # kernel argument register offsets, from the xclbin's own metadata
+    meta = tempfile.mktemp(suffix=".xml")
+    subprocess.run(["xclbinutil", "--quiet", "--force", "--dump-section",
+                    f"EMBEDDED_METADATA:RAW:{meta}", "--input", a.xclbin], check=True)
+    kx = ET.parse(meta).getroot().find(".//kernel")
+    args = [(int(g.get("offset"), 16), int(g.get("size"), 16))
+            for g in sorted(kx.findall("arg"), key=lambda g: int(g.get("id")))]
+
+    # pyxrt (XRT 2.19) has no register access, so use the XRT C API for everything
+    lib = ctypes.CDLL(os.path.join(os.environ.get("XILINX_XRT", "/opt/xilinx/xrt"), "lib", "libxrt_coreutil.so"))
+    vp, u32, u64, sz = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t
+    lib.xrtDeviceOpen.restype = vp; lib.xrtDeviceOpen.argtypes = [ctypes.c_uint]
+    lib.xrtDeviceOpenByBDF.restype = vp; lib.xrtDeviceOpenByBDF.argtypes = [ctypes.c_char_p]
+    lib.xrtDeviceLoadXclbinFile.argtypes = [vp, ctypes.c_char_p]
+    lib.xrtDeviceGetXclbinUUID.argtypes = [vp, vp]
+    lib.xrtPLKernelOpenExclusive.restype = vp; lib.xrtPLKernelOpenExclusive.argtypes = [vp, vp, ctypes.c_char_p]
+    lib.xrtKernelArgGroupId.argtypes = [vp, ctypes.c_int]
+    lib.xrtKernelReadRegister.argtypes = [vp, u32, ctypes.POINTER(u32)]
+    lib.xrtKernelWriteRegister.argtypes = [vp, u32, u32]
+    lib.xrtBOAlloc.restype = vp; lib.xrtBOAlloc.argtypes = [vp, sz, u64, u32]
+    lib.xrtBOWrite.argtypes = [vp, vp, sz, sz]
+    lib.xrtBOSync.argtypes = [vp, ctypes.c_int, sz, sz]
+    lib.xrtBOAddress.restype = u64; lib.xrtBOAddress.argtypes = [vp]
+
+    def ok(rc, what):
+        if rc != 0:
+            raise RuntimeError(f"XRT C API: {what} failed (rc={rc}, errno={ctypes.get_errno()})")
+
+    dh = lib.xrtDeviceOpen(int(a.device)) if a.device.isdigit() else lib.xrtDeviceOpenByBDF(a.device.encode())
+    if not dh:
+        raise RuntimeError("XRT C API: could not open device")
+    ok(lib.xrtDeviceLoadXclbinFile(dh, a.xclbin.encode()), "load xclbin")
+    xuid = (ctypes.c_ubyte * 16)()
+    ok(lib.xrtDeviceGetXclbinUUID(dh, ctypes.cast(xuid, vp)), "get xclbin uuid")
+    kh = lib.xrtPLKernelOpenExclusive(dh, ctypes.cast(xuid, vp), b"llm_kernel")
+    if not kh:
+        raise RuntimeError("XRT C API: could not open llm_kernel exclusively")
+
     bos = []
     for p in range(cfg.N_HBM):
         size = max(img.hi[p], kv_end()) + PAGE
-        bo = pyxrt.bo(dev, size, pyxrt.bo.normal, krn.group_id(N_SCALAR_ARGS + p))
+        grp = lib.xrtKernelArgGroupId(kh, N_SCALAR_ARGS + p)
+        bh = lib.xrtBOAlloc(dh, size, 0, grp)
+        if not bh:
+            raise RuntimeError(f"XRT C API: buffer alloc failed for port {p} (group {grp}, {size} B)")
         for pg, buf in img.pages[p].items():
-            bo.write(np.frombuffer(buf, np.uint8), pg * PAGE)
-        bo.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE, size, 0)
-        bos.append(bo)
-    print("[host] HBM loaded, bank bases:", " ".join(f"{bo.address():#x}" for bo in bos[:4]), "...")
+            arr = np.frombuffer(buf, np.uint8)
+            ok(lib.xrtBOWrite(bh, arr.ctypes.data, arr.nbytes, pg * PAGE), "bo write")
+        ok(lib.xrtBOSync(bh, 0, size, 0), "bo sync to device")   # 0 = XCL_BO_SYNC_BO_TO_DEVICE
+        bos.append(bh)
+    addrs = [lib.xrtBOAddress(bh) for bh in bos]
+    print("[host] HBM loaded, bank bases:", " ".join(f"{x:#x}" for x in addrs[:4]), "...")
+
+    def wr(off, v):
+        ok(lib.xrtKernelWriteRegister(kh, off, v & 0xFFFFFFFF), f"write reg {off:#x}")
+
+    def rd(off):
+        v = u32()
+        ok(lib.xrtKernelReadRegister(kh, off, ctypes.byref(v)), f"read reg {off:#x}")
+        return v.value
 
     def run(token, pos):
-        r = krn(A["prog"], qm.n_instr, pos, 0, token, *bos)
-        st = r.wait()
-        return krn.read_register(0x20), krn.read_register(0x40), st
+        vals = [A["prog"], qm.n_instr, pos, 0, token] + addrs
+        for (off, size), v in zip(args, vals):
+            v = int(v)
+            wr(off, v)
+            if size == 8:
+                wr(off + 4, v >> 32)
+        wr(0x00, 0x1)                                  # ap_start
+        t_end = time.time() + 30
+        while not (rd(0x00) & 0x2):                    # ap_done
+            if time.time() > t_end:
+                raise RuntimeError(f"kernel timeout, ctrl={rd(0x00):#x}")
+        return rd(0x20), rd(0x40), None
 
     ids = tok.chat(a.prompt)
     print(f"[host] prompt: {a.prompt!r} ({len(ids)} tokens)")
