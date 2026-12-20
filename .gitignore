@@ -16,6 +16,9 @@ usage_statistics_webtalk.*
 _x/
 *.xo
 *.xclbin
+*.xclbin.info
+*.link_summary
+.ipcache/
 *.ltx
 # Verilator
 obj_dir/

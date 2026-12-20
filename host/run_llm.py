@@ -64,9 +64,10 @@ def main():
     ap.add_argument("--device", default="0", help="device index or BDF")
     ap.add_argument("-n", type=int, default=64)
     ap.add_argument("--check", action="store_true", help="compare every token with the CPU golden")
+    ap.add_argument("--mhz", type=float, default=100.0,
+                    help="kernel clock of the xclbin in MHz (DATA_CLK in xclbinutil --info), for cycle->time")
     a = ap.parse_args()
 
-    import pyxrt
     tok = Tokenizer(Path(a.model) / "tokenizer.json")
     fm = FloatLlama(a.model)
     cal = ROOT / "build/tinyllama_calib.json"
@@ -175,7 +176,7 @@ def main():
             if g != nxt:
                 print(f"\n[check] MISMATCH at prompt pos {pos}: fpga {nxt} golden {g}")
                 return 1
-    print(f"[host] prefill {len(ids) - 1} tokens in {time.time() - t0:.2f}s (last: {cyc} cycles = {cyc / 300:.0f} us)")
+    print(f"[host] prefill {len(ids) - 1} tokens in {time.time() - t0:.2f}s (last: {cyc} cycles = {cyc / a.mhz:.0f} us)")
     out, t0 = [], time.time()
     sys.stdout.write("\n[FPGA] ")
     while len(out) < a.n and nxt != tok.eos:
@@ -192,7 +193,7 @@ def main():
                 return 1
     dt = time.time() - t0
     print(f"\n[host] {len(out)} tokens in {dt:.2f}s = {len(out) / max(dt, 1e-9):.1f} tok/s "
-          f"(kernel {cyc} cycles/token = {300e6 / max(cyc, 1):.0f} tok/s at 300 MHz)")
+          f"(kernel {cyc} cycles/token = {a.mhz * 1e6 / max(cyc, 1):.0f} tok/s at {a.mhz:g} MHz)")
     return 0
 
 
